@@ -1,7 +1,7 @@
 """Run python-snap7's server emulator for the Java tests.
 
 Prints ``PORT <n>`` once it listens on a free localhost port, then serves until its
-standard input closes. DB1 holds bytes(range(256)) * 4, DB2 is 64 KiB of zeros (larger
+standard input closes. DB1 holds bytes(range(256)) * 8, DB2 is 64 KiB of zeros (larger
 than one PDU), and every other area holds 100 bytes.
 """
 
@@ -20,7 +20,7 @@ def free_port() -> int:
 
 def main() -> None:
     server = Server(log=False)
-    server.register_area(SrvArea.DB, 1, bytearray(bytes(range(256)) * 4))
+    server.register_area(SrvArea.DB, 1, bytearray(bytes(range(256)) * 8))
     server.register_area(SrvArea.DB, 2, bytearray(65536))
     server.register_area(SrvArea.DB, 3, bytearray(100))
     for area in (SrvArea.PE, SrvArea.PA, SrvArea.MK, SrvArea.TM, SrvArea.CT):

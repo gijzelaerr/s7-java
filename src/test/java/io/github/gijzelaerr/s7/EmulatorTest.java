@@ -63,6 +63,22 @@ class EmulatorTest {
     }
 
     @Test
+    void readsAndWritesLogoVariableMemory() {
+        String address = System.getenv("S7_EMULATOR");
+        int colon = address.lastIndexOf(':');
+        try (Logo logo = new Logo()) {
+            logo.connect(address.substring(0, colon), 0x1000, 0x2000, Integer.parseInt(address.substring(colon + 1)));
+            String[] addresses = {"V1200", "VW1202", "VD1204", "V1209.6"};
+            long[] values = {171, -1234, -123456789, 1};
+            for (int i = 0; i < addresses.length; i++) {
+                logo.write(addresses[i], values[i]);
+                assertEquals(values[i], logo.read(addresses[i]), addresses[i]);
+            }
+            assertEquals((byte) (1209 % 256 | 0x40), logo.dbRead(1, 1209, 1)[0], "setting bit 6 changed other bits");
+        }
+    }
+
+    @Test
     void splitsTransfersLargerThanAPdu() {
         byte[] data = new byte[5000];
         for (int i = 0; i < data.length; i++) {
