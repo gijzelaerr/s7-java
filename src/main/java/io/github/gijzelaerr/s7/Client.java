@@ -750,6 +750,217 @@ public class Client implements AutoCloseable {
         return 0;
     }
 
+    // ----- typed access -----------------------------------------------------------------------------------------
+
+    /** Reads {@code count} values of a single-value {@code struct} format such as {@code ">f"} or {@code ">h"}. */
+    public List<Object> dbReadArray(int dbNumber, int start, int count, String fmt) {
+        StructFormat f = StructFormat.of(fmt);
+        byte[] data = dbRead(dbNumber, start, f.size() * count);
+        List<Object> out = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            out.add(f.unpack(data, i * f.size()));
+        }
+        return out;
+    }
+
+    /** Writes values packed with a single-value {@code struct} format such as {@code ">f"}. */
+    public int dbWriteArray(int dbNumber, int start, List<?> values, String fmt) {
+        StructFormat f = StructFormat.of(fmt);
+        byte[] data = new byte[f.size() * values.size()];
+        for (int i = 0; i < values.size(); i++) {
+            f.pack(data, i * f.size(), values.get(i));
+        }
+        return dbWrite(dbNumber, start, data);
+    }
+
+    private static Tag resolve(Tag tag) {
+        if (tag.isSymbolic()) {
+            throw new UnsupportedOperationException(
+                    "Symbolic (LID-based) tag access is not supported by the classic S7 client.");
+        }
+        return tag;
+    }
+
+    /** Reads a typed value at a PLC4X address such as {@code DB1:10:INT} ({@code Tag.from_string}). */
+    public Object readTag(String address) {
+        return readTag(Tags.parsePlc4x(address, ""));
+    }
+
+    public Object readTag(Tag tag) {
+        return readTag(tag, java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    /** Reads a typed value; see {@link Tags} for the Java type of each S7 type. */
+    public Object readTag(Tag tag, java.nio.charset.Charset encoding) {
+        Tag t = resolve(tag);
+        byte[] data = readArea(t.area(), t.dbNumber(), t.byteOffset(), t.size());
+        return Tags.decodeTag(t, data, encoding);
+    }
+
+    public int writeTag(String address, Object value) {
+        return writeTag(Tags.parsePlc4x(address, ""), value);
+    }
+
+    public int writeTag(Tag tag, Object value) {
+        return writeTag(tag, value, java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    /** Writes a typed value; a BOOL write reads the byte first to keep its other bits. */
+    public int writeTag(Tag tag, Object value, java.nio.charset.Charset encoding) {
+        Tag t = resolve(tag);
+        int size = t.size();
+        byte[] buf = new byte[size];
+        if (t.datatype().equalsIgnoreCase("BOOL")) {
+            byte[] current = readArea(t.area(), t.dbNumber(), t.byteOffset(), size);
+            System.arraycopy(current, 0, buf, 0, Math.min(size, current.length));
+        }
+        Tags.encodeTag(t, buf, value, encoding);
+        return writeArea(t.area(), t.dbNumber(), t.byteOffset(), buf);
+    }
+
+    /** Reads several tags (PLC4X address strings or {@link Tag}s) in as few requests as possible. */
+    public List<Object> readTags(List<?> tags) {
+        return readTags(tags, java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    public List<Object> readTags(List<?> tags, java.nio.charset.Charset encoding) {
+        List<Tag> resolved = new ArrayList<>();
+        for (Object o : tags) {
+            resolved.add(o instanceof Tag t ? t : Tags.parsePlc4x(o.toString(), ""));
+        }
+        for (Tag t : resolved) {
+            resolve(t);
+        }
+        List<Item> items = new ArrayList<>();
+        for (Tag t : resolved) {
+            items.add(new Item(t.area(), t.dbNumber(), t.byteOffset(), t.size(), null));
+        }
+        List<byte[]> data = readMultiVars(items);
+        List<Object> out = new ArrayList<>();
+        for (int i = 0; i < resolved.size(); i++) {
+            out.add(Tags.decodeTag(resolved.get(i), data.get(i), encoding));
+        }
+        return out;
+    }
+
+    public boolean dbReadBool(int dbNumber, int byteOffset, int bitOffset) {
+        Util.checkBitIndex(bitOffset);
+        return Util.getBool(dbRead(dbNumber, byteOffset, 1), 0, bitOffset);
+    }
+
+    /** Writes one bit, keeping the other bits of its byte (read, modify, write). */
+    public void dbWriteBool(int dbNumber, int byteOffset, int bitOffset, boolean value) {
+        Util.checkBitIndex(bitOffset);
+        byte[] data = dbRead(dbNumber, byteOffset, 1);
+        Util.setBool(data, 0, bitOffset, value);
+        dbWrite(dbNumber, byteOffset, data);
+    }
+
+    public int dbReadByte(int dbNumber, int offset) {
+        return dbRead(dbNumber, offset, 1)[0] & 0xFF;
+    }
+
+    public void dbWriteByte(int dbNumber, int offset, int value) {
+        dbWrite(dbNumber, offset, Util.setByte(new byte[1], 0, value));
+    }
+
+    public int dbReadInt(int dbNumber, int offset) {
+        return Util.getInt(dbRead(dbNumber, offset, 2), 0);
+    }
+
+    public void dbWriteInt(int dbNumber, int offset, int value) {
+        dbWrite(dbNumber, offset, Util.setInt(new byte[2], 0, value));
+    }
+
+    public int dbReadUint(int dbNumber, int offset) {
+        return Util.getUint(dbRead(dbNumber, offset, 2), 0);
+    }
+
+    public void dbWriteUint(int dbNumber, int offset, int value) {
+        dbWrite(dbNumber, offset, Util.setUint(new byte[2], 0, value));
+    }
+
+    public int dbReadWord(int dbNumber, int offset) {
+        return Util.getWord(dbRead(dbNumber, offset, 2), 0);
+    }
+
+    public void dbWriteWord(int dbNumber, int offset, int value) {
+        dbWrite(dbNumber, offset, Util.setWord(new byte[2], 0, value));
+    }
+
+    public int dbReadDint(int dbNumber, int offset) {
+        return Util.getDint(dbRead(dbNumber, offset, 4), 0);
+    }
+
+    public void dbWriteDint(int dbNumber, int offset, long value) {
+        dbWrite(dbNumber, offset, Util.setDint(new byte[4], 0, value));
+    }
+
+    public long dbReadUdint(int dbNumber, int offset) {
+        return Util.getUdint(dbRead(dbNumber, offset, 4), 0);
+    }
+
+    public void dbWriteUdint(int dbNumber, int offset, long value) {
+        dbWrite(dbNumber, offset, Util.setUdint(new byte[4], 0, value));
+    }
+
+    public long dbReadDword(int dbNumber, int offset) {
+        return Util.getDword(dbRead(dbNumber, offset, 4), 0);
+    }
+
+    public void dbWriteDword(int dbNumber, int offset, long value) {
+        dbWrite(dbNumber, offset, Util.setDword(new byte[4], 0, value));
+    }
+
+    public float dbReadReal(int dbNumber, int offset) {
+        return Util.getReal(dbRead(dbNumber, offset, 4), 0);
+    }
+
+    public void dbWriteReal(int dbNumber, int offset, double value) {
+        dbWrite(dbNumber, offset, Util.setReal(new byte[4], 0, value));
+    }
+
+    public double dbReadLreal(int dbNumber, int offset) {
+        return Util.getLreal(dbRead(dbNumber, offset, 8), 0);
+    }
+
+    public void dbWriteLreal(int dbNumber, int offset, double value) {
+        dbWrite(dbNumber, offset, Util.setLreal(new byte[8], 0, value));
+    }
+
+    /** Reads an S7 STRING: its 2-byte header first, then the whole string. */
+    public String dbReadString(int dbNumber, int offset) {
+        int maxLength = dbRead(dbNumber, offset, 2)[0] & 0xFF;
+        return Util.getString(dbRead(dbNumber, offset, 2 + maxLength), 0);
+    }
+
+    public void dbWriteString(int dbNumber, int offset, String value) {
+        dbWriteString(dbNumber, offset, value, 254);
+    }
+
+    public void dbWriteString(int dbNumber, int offset, String value, int maxLength) {
+        byte[] data = new byte[2 + maxLength];
+        Util.setString(data, 0, value, maxLength);
+        dbWrite(dbNumber, offset, data);
+    }
+
+    /** Reads an S7 WSTRING: its 4-byte header first, then the whole string. */
+    public String dbReadWstring(int dbNumber, int offset) {
+        byte[] header = dbRead(dbNumber, offset, 4);
+        int maxLength = (header[0] & 0xFF) << 8 | header[1] & 0xFF;
+        return Util.getWstring(dbRead(dbNumber, offset, 4 + maxLength * 2), 0);
+    }
+
+    public void dbWriteWstring(int dbNumber, int offset, String value) {
+        dbWriteWstring(dbNumber, offset, value, 254);
+    }
+
+    public void dbWriteWstring(int dbNumber, int offset, String value, int maxLength) {
+        byte[] data = new byte[4 + maxLength * 2];
+        Util.setWstring(data, 0, value, maxLength);
+        dbWrite(dbNumber, offset, data);
+    }
+
     /** The whole DB; with {@code size} 0 the size comes from the block info (MC7 size, or 65536). */
     public byte[] dbGet(int dbNumber, int size) {
         if (size <= 0) {
