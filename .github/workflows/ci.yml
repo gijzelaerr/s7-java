@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The account runs at most five macOS jobs at once: a newer push cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.os }}, Java ${{ matrix.java }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        java: ["17", "25"]
+        include:
+          - os: macos-latest
+            java: "25"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install python-snap7 at SNAP7_PIN
+        run: python -m pip install "python-snap7 @ git+https://github.com/gijzelaerr/python-snap7@$(cat SNAP7_PIN)"
+      # Maven Central answers bursts of downloads with 429 Too Many Requests: fetch the
+      # plugins and dependencies first, retrying after a pause.
+      - name: Download Maven plugins and dependencies
+        run: |
+          for attempt in 1 2 3; do
+            mvn -B -q dependency:go-offline && exit 0
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Build and unit tests
+        run: mvn -B verify
+      - name: The request vectors are python-snap7's at SNAP7_PIN
+        run: python integration/request_vectors.py --check
+      - name: The client and s7-cli against the python-snap7 emulator
+        run: python integration/run.py
+      - name: Fetch the conformance corpus at CORPUS_PIN
+        run: |
+          git clone --quiet https://github.com/gijzelaerr/s7-lean .corpus
+          git -C .corpus checkout --quiet "$(cat CORPUS_PIN)"
+      - name: The decoder oracle passes the conformance corpus
+        run: python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" java -cp target/classes io.github.gijzelaerr.s7.DecodeOracle
