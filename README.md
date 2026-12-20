@@ -21,8 +21,9 @@ session passwords, auto-reconnect, heartbeat and rate limiting. Typed values (`U
 `dbReadArray`), tag addresses in PLC4X and nodeS7 syntax (`Tags`, `readTag`, `writeTag`, `readTags`, CSV, JSON
 and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow python-snap7. LOGO! (`Logo`),
 peer-to-peer BSEND/USEND (`Partner`, `PartnerFrames`), S7-200 PPI over a serial port you open (`Ppi`) and
-PROFINET DCP discovery over a raw-frame connection you supply (`Discovery`) are there too. Still to come: the
-server emulator.
+PROFINET DCP discovery over a raw-frame connection you supply (`Discovery`) are there too, and so is
+python-snap7's server emulator (`Server`, with the job handling in `ServerJobs`) for testing clients without a
+PLC.
 
 ## Install
 

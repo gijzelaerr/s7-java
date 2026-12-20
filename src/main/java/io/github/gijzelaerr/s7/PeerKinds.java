@@ -124,8 +124,66 @@ final class PeerKinds {
                         dashHex(d.netmask()), dashHex(d.gateway()), dashHex(d.family().getBytes(StandardCharsets.UTF_8)),
                         dashHex(d.mac()));
             }
+            case "serverjob", "serversession" -> server(a);
             default -> throw new OracleModels.Refused();
         };
+    }
+
+    private static String server(List<String> a) throws OracleModels.Refused {
+        need(a, 4);
+        int cpu = nat(a.get(1)) & 0xFF;
+        String[] c = a.get(2).split("\\.", -1);
+        if (c.length != 8) {
+            throw new OracleModels.Refused();
+        }
+        int[] f = new int[8];
+        for (int i = 0; i < 8; i++) {
+            f[i] = nat(c[i]);
+        }
+        ServerJobs.Clock now = new ServerJobs.Clock(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        List<ServerJobs.MemArea> mem = new ArrayList<>();
+        if (!a.get(3).equals("-")) {
+            for (String text : a.get(3).split(",", -1)) {
+                String[] p = text.split("\\.", -1);
+                if (p.length != 4) {
+                    throw new OracleModels.Refused();
+                }
+                mem.add(new ServerJobs.MemArea(nat(p[0]) & 0xFF, nat(p[1]), hex(p[3]), p[2].equals("1")));
+            }
+        }
+        if (a.get(0).equals("serversession")) {
+            ServerJobs.Conversation conv = ServerJobs.session(now, cpu, mem, hex(a.get(4)));
+            return accept(dashHex(conv.sent()), Integer.toString(conv.cpu()), showAreas(mem));
+        }
+        List<byte[]> pdus = new ArrayList<>();
+        for (String h : a.get(4).split(",", -1)) {
+            pdus.add(hex(h));
+        }
+        ServerJobs.Served served = ServerJobs.serveAll(now, cpu, mem, pdus);
+        List<String> texts = new ArrayList<>();
+        for (List<byte[]> frames : served.sent()) {
+            if (frames.isEmpty()) {
+                texts.add("-");
+                continue;
+            }
+            List<String> fs = new ArrayList<>();
+            for (byte[] fr : frames) {
+                fs.add(dashHex(fr));
+            }
+            texts.add(String.join("+", fs));
+        }
+        return accept(String.join(";", texts), Integer.toString(served.cpu()), showAreas(mem));
+    }
+
+    private static String showAreas(List<ServerJobs.MemArea> mem) {
+        if (mem.isEmpty()) {
+            return "-";
+        }
+        List<String> parts = new ArrayList<>();
+        for (ServerJobs.MemArea m : mem) {
+            parts.add(m.code() + "." + m.index() + "." + (m.readOnly() ? "1" : "0") + "." + dashHex(m.data()));
+        }
+        return String.join(",", parts);
     }
 
     private static String logo(List<String> a) throws OracleModels.Refused {
