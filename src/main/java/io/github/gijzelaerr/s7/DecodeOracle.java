@@ -910,7 +910,7 @@ public final class DecodeOracle {
                 return szlRecord(hex(p.get(1)));
             }
             case "logo", "logowrite", "partner", "partnerack", "usend", "bsendrecv", "ppiframe", "ppiread", "ppiencode",
-                    "ppiexchange", "ppireq", "dcpidentify", "dcpresponse" -> {
+                    "ppiexchange", "ppireq", "dcpidentify", "dcpresponse", "serverjob", "serversession" -> {
                 try {
                     return PeerKinds.answer(p);
                 } catch (OracleModels.Refused | RuntimeException e) {
