@@ -1,0 +1,1426 @@
+package io.github.gijzelaerr.s7;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * Synchronous client for classic S7 communication (python-snap7's {@code Client}): S7-300/400, and S7-1200/1500 with
+ * PUT/GET enabled.
+ *
+ * <pre>{@code
+ * try (Client client = new Client()) {
+ *     client.connect("192.168.1.10", 0, 1);
+ *     byte[] data = client.dbRead(1, 0, 4);
+ * }
+ * }</pre>
+ *
+ * <p>A client is meant to be used by one thread at a time; the heartbeat thread, when enabled, takes the same lock.
+ */
+public class Client implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger(Client.class.getName());
+
+    /** At most this many items go in one multi-variable request. */
+    public static final int MAX_VARS = 20;
+
+    /** A listener told about each PLC operation: its name, duration in seconds and whether it failed. */
+    @FunctionalInterface
+    public interface OperationListener {
+        void onOperation(String operation, double seconds, boolean error);
+    }
+
+    /** One area access of {@link #readMultiVars} or {@link #writeMultiVars}. */
+    public record Item(Area area, int dbNumber, int start, int size, byte[] data) {
+        /** A read item of {@code size} elements. */
+        public static Item read(Area area, int dbNumber, int start, int size) {
+            return new Item(area, dbNumber, start, size, null);
+        }
+
+        /** A write item. */
+        public static Item write(Area area, int dbNumber, int start, byte[] data) {
+            return new Item(area, dbNumber, start, data.length, data.clone());
+        }
+    }
+
+    /** One forced bit of the force table (SZL 0x0025). */
+    public record ForceEntry(int area, int byteOffset, int bit, boolean value) {}
+
+    /** One diagnostic buffer entry; {@code timestamp} is null when its BCD time stamp does not decode. */
+    public record DiagnosticEntry(int eventId, LocalDateTime timestamp, String info) {}
+
+    protected IsoTcpConnection connection;
+    protected Protocol protocol = new Protocol();
+    protected volatile boolean connected;
+    protected String host = "";
+    protected int port = 102;
+    protected int rack;
+    protected int slot;
+    protected int pduLength = 480;
+    protected int localTsap = 0x0100;
+    protected int remoteTsap = 0x0102;
+    protected byte[] remoteTsapBytes;
+    protected int connectionType = 1;
+    private int execTime;
+    private final Map<Parameter, Integer> params = new HashMap<>();
+
+    private int multiReadMaxGap = 5;
+    private boolean useOptimizer = true;
+    private int maxParallel = 1;
+    private OptimizationPlan optPlan;
+
+    private boolean autoReconnect;
+    private int maxRetries = 3;
+    private double retryDelay = 1.0;
+    private double backoffFactor = 2.0;
+    private double maxDelay = 30.0;
+    private Runnable onDisconnect;
+    private Runnable onReconnect;
+    private OperationListener onOperation;
+    private RateLimiter rateLimiter = new RateLimiter();
+    private final ThreadLocal<Integer> operationDepth = ThreadLocal.withInitial(() -> 0);
+
+    private double heartbeatInterval;
+    private Thread heartbeatThread;
+    private volatile boolean heartbeatStop;
+    private volatile boolean alive;
+
+    protected final ReentrantLock lock = new ReentrantLock();
+
+    private record OptimizationPlan(List<Integer> key, List<Optimizer.ReadPacket> packets) {}
+
+    public Client() {
+        params.put(Parameter.LOCAL_PORT, 0);
+        params.put(Parameter.REMOTE_PORT, 102);
+        params.put(Parameter.PING_TIMEOUT, 750);
+        params.put(Parameter.SEND_TIMEOUT, 10);
+        params.put(Parameter.RECV_TIMEOUT, 5000);
+        params.put(Parameter.SRC_REF, 256);
+        params.put(Parameter.DST_REF, 0);
+        params.put(Parameter.SRC_TSAP, 256);
+        params.put(Parameter.PDU_REQUEST, 480);
+    }
+
+    // ----- configuration ----------------------------------------------------------------------------------------
+
+    /** Reconnects automatically (with exponential backoff) when the connection is lost during an operation. */
+    public Client setAutoReconnect(boolean enabled, int maxRetries, double retryDelaySeconds, double backoffFactor,
+            double maxDelaySeconds) {
+        this.autoReconnect = enabled;
+        this.maxRetries = maxRetries;
+        this.retryDelay = retryDelaySeconds;
+        this.backoffFactor = backoffFactor;
+        this.maxDelay = maxDelaySeconds;
+        return this;
+    }
+
+    public Client setAutoReconnect(boolean enabled) {
+        this.autoReconnect = enabled;
+        return this;
+    }
+
+    /** Probes the connection every {@code seconds} (0 disables) from a background thread. */
+    public Client setHeartbeatInterval(double seconds) {
+        this.heartbeatInterval = seconds;
+        return this;
+    }
+
+    /** Limits the outbound request rate. */
+    public Client setRateLimiter(RateLimiter limiter) {
+        this.rateLimiter = limiter;
+        return this;
+    }
+
+    public Client setOnDisconnect(Runnable callback) {
+        this.onDisconnect = callback;
+        return this;
+    }
+
+    public Client setOnReconnect(Runnable callback) {
+        this.onReconnect = callback;
+        return this;
+    }
+
+    public Client setOnOperation(OperationListener listener) {
+        this.onOperation = listener;
+        return this;
+    }
+
+    /** Whether {@link #readMultiVars} merges and packs items (experimental, on by default). */
+    public Client setUseOptimizer(boolean enabled) {
+        this.useOptimizer = enabled;
+        return this;
+    }
+
+    public boolean useOptimizer() {
+        return useOptimizer;
+    }
+
+    /** The largest gap, in bytes, the optimizer bridges between two items. */
+    public Client setMultiReadMaxGap(int bytes) {
+        this.multiReadMaxGap = bytes;
+        return this;
+    }
+
+    /** How many optimized requests may be in flight at once (set from the PDU size on connect). */
+    public Client setMaxParallel(int requests) {
+        this.maxParallel = requests;
+        return this;
+    }
+
+    public int maxParallel() {
+        return maxParallel;
+    }
+
+    /** Sets the address and TSAPs used by the next {@link #connect()}. */
+    public void setConnectionParams(String address, int localTsap, int remoteTsap) {
+        this.host = address;
+        this.localTsap = localTsap;
+        this.remoteTsap = remoteTsap;
+        this.remoteTsapBytes = null;
+    }
+
+    /** Connection type: 1 = PG, 2 = OP, 3 = S7 basic. */
+    public void setConnectionType(int connectionType) {
+        this.connectionType = connectionType;
+    }
+
+    public int getParam(Parameter param) {
+        if (!param.clientParameter()) {
+            throw new S7Exception("Parameter " + param + " not valid for client");
+        }
+        if (param == Parameter.SRC_TSAP) {
+            return localTsap;
+        }
+        return params.getOrDefault(param, 0);
+    }
+
+    public int setParam(Parameter param, int value) {
+        if (param == Parameter.REMOTE_PORT && connected) {
+            throw new S7Exception("Cannot change RemotePort while connected");
+        }
+        if (param == Parameter.PDU_REQUEST) {
+            pduLength = value;
+        }
+        if (param == Parameter.RECV_TIMEOUT) {
+            if (value <= 0) {
+                throw new IllegalArgumentException(
+                        "RecvTimeout must be a positive number of milliseconds, got " + value);
+            }
+            if (connection != null) {
+                connection.setReceiveTimeout(value);
+            }
+        }
+        params.put(param, value);
+        return 0;
+    }
+
+    private int receiveTimeout() {
+        return params.get(Parameter.RECV_TIMEOUT);
+    }
+
+    public int getPduLength() {
+        return pduLength;
+    }
+
+    public int getExecTime() {
+        return execTime;
+    }
+
+    public String host() {
+        return host;
+    }
+
+    /** Whether the client believes it is connected and the socket still looks open. */
+    public boolean getConnected() {
+        return connected && connection != null && connection.checkConnection();
+    }
+
+    /** Whether the last heartbeat succeeded (or, without heartbeat, whether the client is connected). */
+    public boolean isAlive() {
+        return heartbeatInterval <= 0 ? connected : alive;
+    }
+
+    // ----- connection -------------------------------------------------------------------------------------------
+
+    /** Connects to the CPU at {@code rack} and {@code slot} on port 102. */
+    public Client connect(String address, int rack, int slot) {
+        return connect(address, rack, slot, 102);
+    }
+
+    /** Connects to the CPU at {@code rack} and {@code slot}. */
+    public Client connect(String address, int rack, int slot, int tcpPort) {
+        this.remoteTsap = connectionType << 8 | rack << 5 | slot;
+        this.remoteTsapBytes = null;
+        return doConnect(address, rack, slot, tcpPort);
+    }
+
+    /** Connects with the TSAPs set by {@link #setConnectionParams}. */
+    public Client connect() {
+        return doConnect(host, 0, 0, params.get(Parameter.REMOTE_PORT));
+    }
+
+    protected IsoTcpConnection newConnection(String address, int tcpPort) {
+        return remoteTsapBytes != null
+                ? new IsoTcpConnection(address, tcpPort, localTsap, remoteTsapBytes)
+                : new IsoTcpConnection(address, tcpPort, localTsap, remoteTsap);
+    }
+
+    protected Client doConnect(String address, int rack, int slot, int tcpPort) {
+        this.host = address;
+        this.port = tcpPort;
+        this.rack = rack;
+        this.slot = slot;
+        params.put(Parameter.REMOTE_PORT, tcpPort);
+        try {
+            long start = System.nanoTime();
+            connection = newConnection(address, tcpPort);
+            connection.connect(5000);
+            connection.setReceiveTimeout(receiveTimeout());
+            protocol = new Protocol();
+            setupCommunication();
+            connected = true;
+            alive = true;
+            execTime = (int) ((System.nanoTime() - start) / 1_000_000);
+            LOG.info("Connected to " + address + ":" + tcpPort + " rack " + rack + " slot " + slot);
+            startHeartbeat();
+            if (useOptimizer) {
+                autoTuneParallel();
+            }
+        } catch (RuntimeException e) {
+            disconnect();
+            if (e instanceof S7Exception) {
+                throw e;
+            }
+            throw new S7ConnectionException("Connection failed: " + e.getMessage(), e);
+        }
+        return this;
+    }
+
+    /**
+     * Connects through a gateway CPU to a CPU on another subnet (experimental).
+     *
+     * @param subnet the S7 subnet ID of the target network, from {@link IsoTcpConnection#parseSubnetId}
+     * @param destAddress the target's address on its subnet, from {@link IsoTcpConnection#routingAddress}
+     */
+    public Client connectRouted(String address, int routerRack, int routerSlot, int[] subnet, int destRack,
+            int destSlot, byte[] destAddress, int tcpPort, int timeoutMs) {
+        this.host = address;
+        this.port = tcpPort;
+        this.rack = routerRack;
+        this.slot = routerSlot;
+        params.put(Parameter.REMOTE_PORT, tcpPort);
+        this.remoteTsap = connectionType << 8 | routerRack << 5 | routerSlot;
+        this.remoteTsapBytes = null;
+        try {
+            long start = System.nanoTime();
+            connection = new IsoTcpConnection(address, tcpPort, localTsap, remoteTsap);
+            connection.setRouting(subnet, destRack, destSlot, destAddress, connectionType);
+            connection.connect(timeoutMs);
+            protocol = new Protocol();
+            setupCommunication();
+            connected = true;
+            execTime = (int) ((System.nanoTime() - start) / 1_000_000);
+        } catch (RuntimeException e) {
+            disconnect();
+            if (e instanceof S7Exception) {
+                throw e;
+            }
+            throw new S7ConnectionException("Routed connection failed: " + e.getMessage(), e);
+        }
+        return this;
+    }
+
+    /** Disconnects; safe to call when not connected. */
+    public int disconnect() {
+        stopHeartbeat();
+        if (connection != null) {
+            connection.disconnect();
+            connection = null;
+        }
+        connected = false;
+        alive = false;
+        optPlan = null;
+        return 0;
+    }
+
+    @Override
+    public void close() {
+        disconnect();
+    }
+
+    private void setupCommunication() {
+        byte[] request = protocol.buildSetupCommunicationRequest(1, 1, pduLength);
+        Response response = sendReceive(request, 3, null);
+        if (response.parameters != null && response.parameters.pduLength != null) {
+            int negotiated = response.parameters.pduLength;
+            if (negotiated < 64) {
+                LOG.warning("Server negotiated implausible PDU length " + negotiated + ", using minimum 240");
+                negotiated = 240;
+            }
+            pduLength = negotiated;
+            params.put(Parameter.PDU_REQUEST, pduLength);
+        }
+    }
+
+    private void autoTuneParallel() {
+        if (pduLength >= 960) {
+            maxParallel = 8;
+        } else if (pduLength >= 480) {
+            maxParallel = 4;
+        } else if (pduLength >= 240) {
+            maxParallel = 2;
+        } else {
+            maxParallel = 1;
+        }
+    }
+
+    protected IsoTcpConnection getConnection() {
+        if (connection == null) {
+            throw new S7ConnectionException("Not connected to PLC");
+        }
+        return connection;
+    }
+
+    private void requireConnected() {
+        if (!getConnected()) {
+            throw new S7ConnectionException("Not connected to PLC");
+        }
+    }
+
+    protected void sendData(IsoTcpConnection conn, byte[] request) {
+        rateLimiter.acquire();
+        conn.sendData(request);
+    }
+
+    /** Receives one PDU; a timeout ends the connection, since a late reply would answer a later request. */
+    protected static byte[] receive(IsoTcpConnection conn) {
+        try {
+            return conn.receiveData();
+        } catch (S7TimeoutException e) {
+            conn.markDisconnected();
+            throw e;
+        }
+    }
+
+    /** Sends a request and returns its parsed reply, skipping up to {@code maxStaleRetries} stale replies. */
+    protected Response sendReceive(byte[] request, int maxStaleRetries, boolean[] sent) {
+        IsoTcpConnection conn = getConnection();
+        lock.lock();
+        try {
+            sendData(conn, request);
+            if (sent != null) {
+                sent[0] = true;
+            }
+            for (int attempt = 0; attempt <= maxStaleRetries; attempt++) {
+                byte[] data = receive(conn);
+                Response response = protocol.parseResponse(data);
+                try {
+                    protocol.validatePduReference(response.sequence);
+                    return response;
+                } catch (S7StalePacketException e) {
+                    if (attempt < maxStaleRetries) {
+                        LOG.warning("Stale packet (attempt " + (attempt + 1) + "/" + maxStaleRetries
+                                + "), retrying receive");
+                        continue;
+                    }
+                    throw new S7ProtocolException("Max stale packet retries (" + maxStaleRetries + ") exceeded");
+                }
+            }
+            throw new S7ProtocolException("Failed to receive valid response");
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    protected Response sendReceive(byte[] request) {
+        return sendReceive(request, 3, null);
+    }
+
+    /**
+     * Sends a request, reconnecting and sending it again when the connection is lost and auto-reconnect is on. A
+     * request that is not {@code replaySafe} (a write) is sent again only when it never left.
+     */
+    protected Response sendReceiveWithReconnect(Supplier<byte[]> builder, boolean replaySafe) {
+        boolean[] sent = {false};
+        try {
+            return sendReceive(builder.get(), 3, sent);
+        } catch (S7ConnectionException e) {
+            if (!autoReconnect) {
+                throw e;
+            }
+            LOG.warning("Connection lost during operation: " + e.getMessage());
+            doReconnect();
+            if (sent[0] && !replaySafe) {
+                throw new S7ConnectionException("Connection lost after the request was sent; it may have been "
+                        + "carried out, so it was not sent again. The connection has been restored.", e);
+            }
+            return sendReceive(builder.get(), 3, null);
+        }
+    }
+
+    private void doReconnect() {
+        lock.lock();
+        try {
+            if (connected && connection != null && connection.checkConnection()) {
+                return;
+            }
+            alive = false;
+            runCallback(onDisconnect, "on_disconnect");
+            double delay = retryDelay;
+            Exception last = null;
+            for (int attempt = 1; attempt <= maxRetries; attempt++) {
+                if (connection != null) {
+                    try {
+                        connection.disconnect();
+                    } catch (RuntimeException e) {
+                        // ignored
+                    }
+                    connection = null;
+                }
+                connected = false;
+                try {
+                    connection = newConnection(host, port);
+                    connection.connect(5000);
+                    connection.setReceiveTimeout(receiveTimeout());
+                    protocol = new Protocol();
+                    setupCommunication();
+                    connected = true;
+                    alive = true;
+                    LOG.info("Reconnected to " + host + ":" + port);
+                    runCallback(onReconnect, "on_reconnect");
+                    return;
+                } catch (RuntimeException e) {
+                    last = e;
+                    LOG.warning("Reconnection attempt " + attempt + " failed: " + e.getMessage());
+                    if (attempt < maxRetries) {
+                        double jitter = ThreadLocalRandom.current().nextDouble(0, delay * 0.1 + Double.MIN_VALUE);
+                        sleepSeconds(Math.min(delay + jitter, maxDelay));
+                        delay = Math.min(delay * backoffFactor, maxDelay);
+                    }
+                }
+            }
+            throw new S7ConnectionException("Reconnection failed after " + maxRetries + " attempts: "
+                    + (last == null ? null : last.getMessage()), last);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static void runCallback(Runnable callback, String name) {
+        if (callback == null) {
+            return;
+        }
+        try {
+            callback.run();
+        } catch (RuntimeException e) {
+            LOG.log(Level.FINE, name + " callback raised an exception", e);
+        }
+    }
+
+    private static void sleepSeconds(double seconds) {
+        try {
+            Thread.sleep((long) (seconds * 1000));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new S7ConnectionException("Interrupted while reconnecting", e);
+        }
+    }
+
+    private void startHeartbeat() {
+        if (heartbeatInterval <= 0) {
+            return;
+        }
+        heartbeatStop = false;
+        alive = true;
+        heartbeatThread = new Thread(this::heartbeatLoop, "s7-heartbeat");
+        heartbeatThread.setDaemon(true);
+        heartbeatThread.start();
+    }
+
+    private void stopHeartbeat() {
+        heartbeatStop = true;
+        Thread thread = heartbeatThread;
+        if (thread != null && thread != Thread.currentThread()) {
+            thread.interrupt();
+            try {
+                thread.join((long) ((heartbeatInterval + 2) * 1000));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        heartbeatThread = null;
+    }
+
+    private void heartbeatLoop() {
+        while (!heartbeatStop) {
+            try {
+                Thread.sleep((long) (heartbeatInterval * 1000));
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (heartbeatStop) {
+                return;
+            }
+            if (!connected) {
+                alive = false;
+                if (autoReconnect) {
+                    try {
+                        doReconnect();
+                    } catch (S7ConnectionException e) {
+                        LOG.warning("Heartbeat reconnection failed");
+                    }
+                }
+                continue;
+            }
+            lock.lock();
+            try {
+                if (connected && connection != null) {
+                    heartbeatProbe();
+                    alive = true;
+                }
+            } catch (RuntimeException e) {
+                LOG.warning("Heartbeat probe failed: " + e.getMessage());
+                alive = false;
+                connected = false;
+                if (autoReconnect) {
+                    try {
+                        doReconnect();
+                    } catch (S7ConnectionException e2) {
+                        LOG.warning("Heartbeat reconnection failed");
+                    }
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private void heartbeatProbe() {
+        try {
+            getCpuState();
+        } catch (S7PacketLostException | S7StalePacketException e) {
+            throw e;
+        } catch (S7ProtocolException e) {
+            LOG.fine("Heartbeat probe was refused, connection is alive: " + e.getMessage());
+        }
+    }
+
+    private <T> T instrumented(String operation, Supplier<T> body) {
+        int depth = operationDepth.get();
+        operationDepth.set(depth + 1);
+        long start = System.nanoTime();
+        boolean error = true;
+        try {
+            T result = body.get();
+            error = false;
+            return result;
+        } finally {
+            operationDepth.set(depth);
+            if (depth == 0 && onOperation != null) {
+                try {
+                    onOperation.onOperation(operation, (System.nanoTime() - start) / 1e9, error);
+                } catch (RuntimeException e) {
+                    LOG.log(Level.WARNING, "on_operation callback failed", e);
+                }
+            }
+        }
+    }
+
+    // ----- area access ------------------------------------------------------------------------------------------
+
+    int readChunkCount(WordLen wordLen) {
+        int count = Math.min(pduLength - 18, 8191) / wordLen.width();
+        if (pduLength < 24 || count < 1) {
+            throw new S7ProtocolException("Negotiated PDU cannot hold one read element");
+        }
+        return wordLen == WordLen.BIT ? 1 : count;
+    }
+
+    int writeChunkBytes(WordLen wordLen, int size) {
+        int width = wordLen.width();
+        if (size % width != 0) {
+            throw new IllegalArgumentException("Write data length must be a multiple of the element width");
+        }
+        int chunk = Math.min(pduLength - 35, 8191) / width * width;
+        if (chunk < width) {
+            throw new S7ProtocolException("Negotiated PDU cannot hold one write element");
+        }
+        return wordLen == WordLen.BIT ? 1 : chunk;
+    }
+
+    static int elementAddressStep(WordLen wordLen) {
+        if (wordLen == WordLen.BIT || wordLen == WordLen.TIMER || wordLen == WordLen.COUNTER) {
+            return 1;
+        }
+        return wordLen.width();
+    }
+
+    /** Reads {@code size} elements of the area's default word length (bytes; timers and counters for TM, CT). */
+    public byte[] readArea(Area area, int dbNumber, int start, int size) {
+        return readArea(area, dbNumber, start, size, null);
+    }
+
+    /**
+     * Reads {@code size} elements, split into as many requests as the PDU needs. BIT values come back one byte
+     * each.
+     */
+    public byte[] readArea(Area area, int dbNumber, int start, int size, WordLen wordLen) {
+        return instrumented("read_area", () -> {
+            long t0 = System.nanoTime();
+            WordLen w = wordLen != null ? wordLen : area.defaultWordLen();
+            int maxChunk = readChunkCount(w);
+            DataTypes.checkAddressRange(start, w, size);
+            if (size <= maxChunk) {
+                Response response = sendReceiveWithReconnect(
+                        () -> protocol.buildReadRequest(area, dbNumber, start, w, size), true);
+                byte[] values = protocol.extractReadData(response, w, size);
+                execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+                return values;
+            }
+            java.io.ByteArrayOutputStream result = new java.io.ByteArrayOutputStream();
+            int offset = 0;
+            int remaining = size;
+            while (remaining > 0) {
+                int chunk = Math.min(remaining, maxChunk);
+                int chunkStart = start + offset * elementAddressStep(w);
+                Response response = sendReceiveWithReconnect(
+                        () -> protocol.buildReadRequest(area, dbNumber, chunkStart, w, chunk), true);
+                result.writeBytes(protocol.extractReadData(response, w, chunk));
+                offset += chunk;
+                remaining -= chunk;
+            }
+            execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+            return result.toByteArray();
+        });
+    }
+
+    /** Writes bytes with the area's default word length. */
+    public int writeArea(Area area, int dbNumber, int start, byte[] data) {
+        return writeArea(area, dbNumber, start, data, null);
+    }
+
+    /** Writes data, split into as many requests as the PDU needs. */
+    public int writeArea(Area area, int dbNumber, int start, byte[] data, WordLen wordLen) {
+        return instrumented("write_area", () -> {
+            long t0 = System.nanoTime();
+            WordLen w = wordLen != null ? wordLen : area.defaultWordLen();
+            int maxChunk = writeChunkBytes(w, data.length);
+            DataTypes.checkAddressRange(start, w, data.length / w.width());
+            if (data.length <= maxChunk) {
+                byte[] copy = data.clone();
+                Response response = sendReceiveWithReconnect(
+                        () -> protocol.buildWriteRequest(area, dbNumber, start, w, copy), false);
+                protocol.checkWriteResponse(response);
+                execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+                return 0;
+            }
+            int offset = 0;
+            int remaining = data.length;
+            while (remaining > 0) {
+                int chunk = Math.min(remaining, maxChunk);
+                byte[] chunkData = Arrays.copyOfRange(data, offset, offset + chunk);
+                int chunkStart = start + offset / w.width() * elementAddressStep(w);
+                Response response = sendReceiveWithReconnect(
+                        () -> protocol.buildWriteRequest(area, dbNumber, chunkStart, w, chunkData), false);
+                protocol.checkWriteResponse(response);
+                offset += chunk;
+                remaining -= chunk;
+            }
+            execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+            return 0;
+        });
+    }
+
+    public byte[] dbRead(int dbNumber, int start, int size) {
+        return readArea(Area.DB, dbNumber, start, size);
+    }
+
+    public int dbWrite(int dbNumber, int start, byte[] data) {
+        writeArea(Area.DB, dbNumber, start, data);
+        return 0;
+    }
+
+    /** The whole DB; with {@code size} 0 the size comes from the block info (MC7 size, or 65536). */
+    public byte[] dbGet(int dbNumber, int size) {
+        if (size <= 0) {
+            BlockInfo info = getBlockInfo(Block.DB, dbNumber);
+            size = info.mc7Size() > 0 ? info.mc7Size() : 65536;
+        }
+        try {
+            return dbRead(dbNumber, 0, size);
+        } catch (S7Exception e) {
+            throw new S7Exception("db_get failed for DB" + dbNumber + " with auto-detected size " + size
+                    + ". Some PLCs (e.g. S7-1200) report incorrect MC7Size in block info. Try passing the actual DB "
+                    + "size explicitly", e);
+        }
+    }
+
+    /** Fills a DB with one byte value; with {@code size} 0 the size comes from the block info. */
+    public int dbFill(int dbNumber, int filler, int size) {
+        if (size <= 0) {
+            BlockInfo info = getBlockInfo(Block.DB, dbNumber);
+            size = info.mc7Size() > 0 ? info.mc7Size() : 65536;
+        }
+        byte[] data = new byte[size];
+        Arrays.fill(data, (byte) filler);
+        try {
+            return dbWrite(dbNumber, 0, data);
+        } catch (S7Exception e) {
+            throw new S7Exception("db_fill failed for DB" + dbNumber + " with auto-detected size " + size
+                    + ". Some PLCs (e.g. S7-1200) report incorrect MC7Size in block info. Try passing the actual DB "
+                    + "size explicitly", e);
+        }
+    }
+
+    public byte[] abRead(int start, int size) {
+        return readArea(Area.PA, 0, start, size);
+    }
+
+    public int abWrite(int start, byte[] data) {
+        return writeArea(Area.PA, 0, start, data);
+    }
+
+    public byte[] ebRead(int start, int size) {
+        return readArea(Area.PE, 0, start, size);
+    }
+
+    public int ebWrite(int start, int size, byte[] data) {
+        return writeArea(Area.PE, 0, start, Arrays.copyOf(data, Math.min(size, data.length)));
+    }
+
+    public byte[] mbRead(int start, int size) {
+        return readArea(Area.MK, 0, start, size);
+    }
+
+    public int mbWrite(int start, int size, byte[] data) {
+        return writeArea(Area.MK, 0, start, Arrays.copyOf(data, Math.min(size, data.length)));
+    }
+
+    /** Reads {@code size} timers (two bytes each). */
+    public byte[] tmRead(int start, int size) {
+        return readArea(Area.TM, 0, start, size);
+    }
+
+    public int tmWrite(int start, int size, byte[] data) {
+        if (data.length != size * 2) {
+            throw new IllegalArgumentException(
+                    "Data length " + data.length + " doesn't match size " + size * 2);
+        }
+        return writeArea(Area.TM, 0, start, data);
+    }
+
+    /** Reads {@code size} counters (two bytes each). */
+    public byte[] ctRead(int start, int size) {
+        return readArea(Area.CT, 0, start, size);
+    }
+
+    public int ctWrite(int start, int size, byte[] data) {
+        if (data.length != size * 2) {
+            throw new IllegalArgumentException(
+                    "Data length " + data.length + " doesn't match size " + size * 2);
+        }
+        return writeArea(Area.CT, 0, start, data);
+    }
+
+    // ----- multi-variable access --------------------------------------------------------------------------------
+
+    private static void checkItemRange(Area area, int start, int count, WordLen wordLen) {
+        DataTypes.checkAddressRange(start, wordLen != null ? wordLen : area.defaultWordLen(), count);
+    }
+
+    /**
+     * Reads several ranges in as few requests as possible; byte-area items go through the optimizer when there are
+     * two or more and it is enabled, counter and timer items are read on their own. Results come back in item
+     * order.
+     */
+    public List<byte[]> readMultiVars(List<Item> items) {
+        return instrumented("read_multi_vars", () -> {
+            List<byte[]> results = new ArrayList<>();
+            if (items.isEmpty()) {
+                return results;
+            }
+            List<Integer> byteIndices = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) {
+                Area a = items.get(i).area();
+                if (a != Area.CT && a != Area.TM) {
+                    byteIndices.add(i);
+                }
+            }
+            boolean optimized = byteIndices.size() > 1 && useOptimizer;
+            Set<Integer> byteSet = optimized ? new HashSet<>(byteIndices) : Set.of();
+            for (int i = 0; i < items.size(); i++) {
+                Item it = items.get(i);
+                checkItemRange(it.area(), it.start(), it.size(), byteSet.contains(i) ? WordLen.BYTE : null);
+            }
+            if (!optimized) {
+                for (Item it : items) {
+                    results.add(readArea(it.area(), it.dbNumber(), it.start(), it.size()));
+                }
+                return results;
+            }
+            List<Item> byteItems = new ArrayList<>();
+            for (int i : byteIndices) {
+                byteItems.add(items.get(i));
+            }
+            List<byte[]> byteResults = readMultiVarsOptimized(byteItems);
+            int next = 0;
+            for (int i = 0; i < items.size(); i++) {
+                Item it = items.get(i);
+                if (byteSet.contains(i)) {
+                    results.add(byteResults.get(next++));
+                } else {
+                    results.add(readArea(it.area(), it.dbNumber(), it.start(), it.size()));
+                }
+            }
+            return results;
+        });
+    }
+
+    private List<byte[]> readMultiVarsOptimized(List<Item> items) {
+        List<Optimizer.ReadItem> readItems = new ArrayList<>();
+        List<Integer> key = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            Item it = items.get(i);
+            readItems.add(new Optimizer.ReadItem(it.area().code(), it.dbNumber(), it.start(), 0, it.size(), i));
+            key.addAll(List.of(it.area().code(), it.dbNumber(), it.start(), it.size()));
+        }
+        List<Optimizer.ReadPacket> packets;
+        if (optPlan != null && optPlan.key().equals(key)) {
+            packets = optPlan.packets();
+        } else {
+            List<Optimizer.ReadItem> sorted = Optimizer.sortItems(readItems);
+            List<Optimizer.ReadBlock> blocks = Optimizer.mergeItems(sorted, multiReadMaxGap,
+                    Math.max(1, pduLength - 18));
+            packets = Optimizer.packetize(blocks, pduLength, MAX_VARS);
+            optPlan = new OptimizationPlan(key, packets);
+        }
+        List<Optimizer.ReadPacket> working = Optimizer.deepCopy(packets);
+        // Build every multi-block request before reading anything, so an address that does not fit is rejected
+        // before the first request is sent (as python-snap7 does, this uses up PDU references).
+        List<Optimizer.ReadPacket> multi = new ArrayList<>();
+        List<byte[]> prebuilt = new ArrayList<>();
+        List<Optimizer.ReadPacket> single = new ArrayList<>();
+        for (Optimizer.ReadPacket packet : working) {
+            if (packet.blocks.size() == 1) {
+                single.add(packet);
+            } else {
+                prebuilt.add(protocol.buildMultiReadRequest(specs(packet)));
+                multi.add(packet);
+            }
+        }
+        for (Optimizer.ReadPacket packet : single) {
+            Optimizer.ReadBlock b = packet.blocks.get(0);
+            Area area = b.area == 0x81 || b.area == 0x82 || b.area == 0x83 || b.area == 0x84 || b.area == 0x1C
+                    || b.area == 0x1D ? Area.fromCode(b.area) : Area.DB;
+            b.buffer = readArea(area, b.dbNumber, b.startOffset, b.byteLength);
+        }
+        if (!multi.isEmpty()) {
+            if (maxParallel > 1 && multi.size() > 1) {
+                executePacketsParallel(multi, prebuilt);
+            } else {
+                executePacketsSequential(multi);
+            }
+        }
+        return Optimizer.extractResults(working, items.size());
+    }
+
+    private static List<int[]> specs(Optimizer.ReadPacket packet) {
+        List<int[]> specs = new ArrayList<>();
+        for (Optimizer.ReadBlock b : packet.blocks) {
+            specs.add(new int[] {b.area, b.dbNumber, b.startOffset, b.byteLength});
+        }
+        return specs;
+    }
+
+    private void executePacketsSequential(List<Optimizer.ReadPacket> packets) {
+        for (Optimizer.ReadPacket packet : packets) {
+            List<int[]> specs = specs(packet);
+            Response response = sendReceiveWithReconnect(() -> protocol.buildMultiReadRequest(specs), true);
+            List<byte[]> data = protocol.extractMultiReadData(response, packet.blocks.size());
+            for (int i = 0; i < packet.blocks.size(); i++) {
+                packet.blocks.get(i).buffer = data.get(i);
+            }
+        }
+    }
+
+    private void executePacketsParallel(List<Optimizer.ReadPacket> packets, List<byte[]> prebuilt) {
+        try {
+            for (int from = 0; from < packets.size(); from += maxParallel) {
+                int to = Math.min(packets.size(), from + maxParallel);
+                List<Optimizer.ReadPacket> chunk = packets.subList(from, to);
+                List<byte[]> requests = prebuilt.subList(from, to);
+                List<Response> responses = sendReceiveParallel(requests);
+                for (int i = 0; i < chunk.size(); i++) {
+                    Optimizer.ReadPacket packet = chunk.get(i);
+                    List<byte[]> data = protocol.extractMultiReadData(responses.get(i), packet.blocks.size());
+                    for (int j = 0; j < packet.blocks.size(); j++) {
+                        packet.blocks.get(j).buffer = data.get(j);
+                    }
+                }
+            }
+        } catch (S7ConnectionException e) {
+            if (!autoReconnect) {
+                throw e;
+            }
+            LOG.warning("Connection lost during parallel read: " + e.getMessage());
+            doReconnect();
+            executePacketsSequential(packets);
+        }
+    }
+
+    /** Sends the requests back to back and collects their replies by PDU reference. */
+    private List<Response> sendReceiveParallel(List<byte[]> requests) {
+        IsoTcpConnection conn = getConnection();
+        lock.lock();
+        try {
+            Map<Integer, Integer> pending = new HashMap<>();
+            for (int i = 0; i < requests.size(); i++) {
+                pending.put(Protocol.u16(requests.get(i), 4), i);
+            }
+            for (byte[] request : requests) {
+                sendData(conn, request);
+            }
+            Response[] results = new Response[requests.size()];
+            int remaining = requests.size();
+            long deadline = System.nanoTime() + conn.timeoutMs() * 1_000_000L;
+            while (remaining > 0) {
+                long wait = (deadline - System.nanoTime()) / 1_000_000L;
+                if (wait <= 0 || !conn.dataAvailable((int) wait)) {
+                    throw new S7TimeoutException("Timeout waiting for " + remaining + " parallel response(s)");
+                }
+                Response response = protocol.parseResponse(receive(conn));
+                Integer index = pending.remove(response.sequence);
+                if (index != null) {
+                    results[index] = response;
+                    remaining--;
+                } else {
+                    LOG.warning("Discarding unexpected response with sequence " + response.sequence);
+                }
+            }
+            return Arrays.asList(results);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Writes several items, each with its own request (at most {@link #MAX_VARS}). */
+    public int writeMultiVars(List<Item> items) {
+        return instrumented("write_multi_vars", () -> {
+            if (items.isEmpty()) {
+                return 0;
+            }
+            if (items.size() > MAX_VARS) {
+                throw new IllegalArgumentException(
+                        "Too many items: " + items.size() + " exceeds MAX_VARS (" + MAX_VARS + ")");
+            }
+            for (Item it : items) {
+                WordLen w = it.area().defaultWordLen();
+                DataTypes.checkAddressRange(it.start(), w, (it.data().length + w.width() - 1) / w.width());
+            }
+            for (Item it : items) {
+                writeArea(it.area(), it.dbNumber(), it.start(), it.data());
+            }
+            return 0;
+        });
+    }
+
+    // ----- blocks -----------------------------------------------------------------------------------------------
+
+    private void checkDataReturnCode(Response response, String what) {
+        int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
+        if (code != 0xFF) {
+            throw new S7ProtocolException(String.format("%s failed: %s (0x%02x)", what,
+                    ErrorCodes.returnCodeDescription(code), code));
+        }
+    }
+
+    /** The block counts by type. */
+    public BlocksList listBlocks() {
+        requireConnected();
+        Response response = sendReceive(protocol.buildListBlocksRequest());
+        protocol.checkUserDataResponse(response, Protocol.GROUP_BLOCK_INFO, Protocol.SUB_LIST_ALL, false);
+        checkDataReturnCode(response, "List blocks");
+        return protocol.parseListBlocks(response);
+    }
+
+    /** The numbers of the blocks of one type (at most {@code maxCount}), following fragmented replies. */
+    public List<Integer> listBlocksOfType(Block blockType, int maxCount) {
+        requireConnected();
+        Response response = sendReceive(protocol.buildListBlocksOfTypeRequest(blockType.code()));
+        protocol.checkUserDataResponse(response, Protocol.GROUP_BLOCK_INFO, Protocol.SUB_LIST_BLOCKS_OF_TYPE, false);
+        checkDataReturnCode(response, "List blocks of type");
+        byte[] accumulated = collectFragments(response, Protocol.GROUP_BLOCK_INFO, Protocol.SUB_LIST_BLOCKS_OF_TYPE,
+                false);
+        List<Integer> numbers = Protocol.blockNumbers(accumulated);
+        return new ArrayList<>(numbers.subList(0, Math.min(Math.max(maxCount, 0), numbers.size())));
+    }
+
+    /** The data of the first reply and every follow-up fragment (at most 100). */
+    private byte[] collectFragments(Response first, int group, int subfunction, boolean szl) {
+        java.io.ByteArrayOutputStream accumulated = new java.io.ByteArrayOutputStream();
+        byte[] firstData = first.payload();
+        if (szl) {
+            if (firstData.length >= 4) {
+                accumulated.write(firstData, 4, firstData.length - 4);
+            }
+        } else {
+            accumulated.writeBytes(firstData);
+        }
+        Response.Parameters p = first.parameters;
+        int lastDataUnit = p != null && p.userData ? p.lastDataUnit : 0;
+        int sequenceNumber = p != null && p.userData ? p.sequenceNumber : 0;
+        Integer dataUnitReference = p != null && p.userData ? p.dataUnitReference : null;
+        int g = p != null && p.userData ? p.group : group;
+        int s = p != null && p.userData ? p.subfunction : subfunction;
+        for (int i = 0; i < 100 && lastDataUnit != 0; i++) {
+            Response response = sendReceive(protocol.buildUserDataFollowupRequest(g, s, sequenceNumber));
+            protocol.checkUserDataResponse(response, group, subfunction, false);
+            int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
+            if (code != 0xFF) {
+                break;
+            }
+            accumulated.writeBytes(response.payload());
+            Protocol.checkDataUnitReference(response.parameters, dataUnitReference);
+            Response.Parameters q = response.parameters;
+            lastDataUnit = q != null && q.userData ? q.lastDataUnit : 0;
+            sequenceNumber = q != null && q.userData ? q.sequenceNumber : 0;
+        }
+        return accumulated.toByteArray();
+    }
+
+    /** A block's metadata. */
+    public BlockInfo getBlockInfo(Block blockType, int number) {
+        requireConnected();
+        Response response = sendReceive(protocol.buildGetBlockInfoRequest(blockType.code(), number));
+        protocol.checkUserDataResponse(response, Protocol.GROUP_BLOCK_INFO, Protocol.SUB_BLOCK_INFO, false);
+        checkDataReturnCode(response, "Get block info");
+        return protocol.parseGetBlockInfo(response);
+    }
+
+    /** The block info of a block's own bytes (an uploaded block). */
+    public BlockInfo getPgBlockInfo(byte[] data) {
+        if (data.length < 36) {
+            byte[] none = new byte[0];
+            return new BlockInfo(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, none, none, none, none, none, 0);
+        }
+        byte[] date = Protocol.ascii("2019/06/27");
+        return new BlockInfo(data[5] & 0xFF, Protocol.u16(data, 6), data[4] & 0xFF, 0, (int) Protocol.u32(data, 8),
+                (int) Protocol.u32(data, 12), 0, (int) Protocol.u32(data, 28), Protocol.u16(data, 32),
+                data[34] & 0xFF, date, date, new byte[0], new byte[0], new byte[0], 0);
+    }
+
+    /** Uploads DB {@code blockNum} without its block header. */
+    public byte[] upload(int blockNum) {
+        return instrumented("upload", () -> {
+            requireConnected();
+            return doUpload(0x41, blockNum, false);
+        });
+    }
+
+    /** Uploads a whole block, header included. */
+    public byte[] fullUpload(Block blockType, int blockNum) {
+        requireConnected();
+        return doUpload(blockType.code(), blockNum, true);
+    }
+
+    private byte[] doUpload(int blockType, int blockNum, boolean includeHeader) {
+        Response response = sendReceive(protocol.buildStartUploadRequest(blockType, blockNum));
+        int uploadId = protocol.parseStartUploadResponse(response)[0];
+        java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+        boolean done = false;
+        for (int i = 0; i < 1000; i++) {
+            Response fragment = sendReceive(protocol.buildUploadRequest(uploadId));
+            Protocol.UploadFragment f = protocol.parseUploadFragment(fragment, i == 0, includeHeader);
+            data.writeBytes(f.payload());
+            if (f.last()) {
+                done = true;
+                break;
+            }
+        }
+        if (!done) {
+            throw new S7ProtocolException("Upload response exceeded fragment limit");
+        }
+        protocol.checkEndUploadResponse(sendReceive(protocol.buildEndUploadRequest(uploadId)));
+        return data.toByteArray();
+    }
+
+    /**
+     * Downloads a block as a DB; {@code blockNum} -1 takes the number from the block's bytes 6-7. The PLC drives the
+     * transfer; a failure after it started closes the connection.
+     */
+    public int download(byte[] data, int blockNum) {
+        return instrumented("download", () -> {
+            requireConnected();
+            IsoTcpConnection conn = getConnection();
+            int number = blockNum;
+            if (number == -1) {
+                number = data.length >= 8 ? Protocol.u16(data, 6) : 1;
+            }
+            lock.lock();
+            try {
+                Response response = sendReceive(protocol.buildDownloadRequest(0x41, number, data));
+                if (response.rawParameters == null || response.rawParameters.length != 1
+                        || response.rawParameters[0] != Protocol.REQUEST_DOWNLOAD) {
+                    throw new S7ProtocolException("Invalid request-download acknowledgement");
+                }
+                try {
+                    int offset = 0;
+                    int maxSlice = pduLength - 18;
+                    if (maxSlice <= 0) {
+                        throw new S7ProtocolException("Negotiated PDU is too small for download");
+                    }
+                    boolean done = false;
+                    for (int i = 0; i < 1000; i++) {
+                        int sequence = Protocol.parseDownloadServiceRequest(receive(conn), Protocol.DOWNLOAD_BLOCK,
+                                number);
+                        int end = Math.min(data.length, offset + maxSlice);
+                        byte[] fragment = Arrays.copyOfRange(data, Math.min(offset, data.length), end);
+                        offset += fragment.length;
+                        boolean last = offset == data.length;
+                        sendData(conn, Protocol.buildDownloadFragmentResponse(sequence, last, fragment));
+                        if (last) {
+                            done = true;
+                            break;
+                        }
+                    }
+                    if (!done) {
+                        throw new S7ProtocolException("Download exceeded fragment limit");
+                    }
+                    int sequence = Protocol.parseDownloadServiceRequest(receive(conn), Protocol.DOWNLOAD_ENDED, number);
+                    sendData(conn, Protocol.buildDownloadEndedResponse(sequence));
+                } catch (RuntimeException e) {
+                    LOG.warning("Download failed after the PLC started it; closing the connection");
+                    conn.disconnect();
+                    connected = false;
+                    throw e;
+                }
+            } finally {
+                lock.unlock();
+            }
+            return 0;
+        });
+    }
+
+    /** Deletes a block (PI service {@code _DELE}). */
+    public int delete(Block blockType, int blockNum) {
+        requireConnected();
+        Response response = sendReceive(protocol.buildDeleteBlockRequest(blockType.code(), blockNum));
+        protocol.checkControlResponse(response);
+        return 0;
+    }
+
+    // ----- CPU control ------------------------------------------------------------------------------------------
+
+    private int control(String operation) {
+        Response response = sendReceive(protocol.buildPlcControlRequest(operation));
+        protocol.checkControlResponse(response);
+        return 0;
+    }
+
+    public int plcStop() {
+        return control("stop");
+    }
+
+    public int plcHotStart() {
+        return control("hot_start");
+    }
+
+    public int plcColdStart() {
+        return control("cold_start");
+    }
+
+    /** Compresses the PLC memory ({@code timeoutMs} is accepted for compatibility). */
+    public int compress(int timeoutMs) {
+        requireConnected();
+        return control("compress");
+    }
+
+    /** Copies RAM to ROM ({@code timeoutMs} is accepted for compatibility). */
+    public int copyRamToRom(int timeoutMs) {
+        requireConnected();
+        return control("copy_ram_to_rom");
+    }
+
+    /** The CPU state: {@link Szl#RUN}, {@link Szl#STOP} or {@link Szl#UNKNOWN} (SZL 0x0424). */
+    public String getCpuState() {
+        return Szl.cpuState(readSzl(0x0424, 0).payload());
+    }
+
+    public LocalDateTime getPlcDateTime() {
+        requireConnected();
+        Response response = sendReceive(protocol.buildGetClockRequest());
+        protocol.checkUserDataResponse(response, Protocol.GROUP_TIME, Protocol.SUB_GET_CLOCK, false);
+        return protocol.parseGetClockResponse(response);
+    }
+
+    public int setPlcDateTime(LocalDateTime dt) {
+        requireConnected();
+        Response response = sendReceive(protocol.buildSetClockRequest(dt));
+        protocol.checkUserDataResponse(response, Protocol.GROUP_TIME, Protocol.SUB_SET_CLOCK, true);
+        return 0;
+    }
+
+    public int setPlcSystemDateTime() {
+        requireConnected();
+        return setPlcDateTime(LocalDateTime.now());
+    }
+
+    // ----- SZL and identification -------------------------------------------------------------------------------
+
+    /** Reads an SZL partial list, following fragmented replies. */
+    public Szl readSzl(int szlId, int index) {
+        requireConnected();
+        Response response = sendReceive(protocol.buildReadSzlRequest(szlId, index));
+        protocol.checkUserDataResponse(response, Protocol.GROUP_SZL, Protocol.SUB_READ_SZL, false);
+        int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
+        if (code != 0xFF) {
+            throw new S7ProtocolException(String.format("Read SZL failed: %s (0x%02x)",
+                    ErrorCodes.returnCodeDescription(code), code));
+        }
+        byte[] data = collectFragments(response, Protocol.GROUP_SZL, Protocol.SUB_READ_SZL, true);
+        return new Szl(data.length, 1, Arrays.copyOf(data, Math.min(data.length, Szl.MAX_DATA)));
+    }
+
+    /** The SZL IDs the CPU offers (SZL 0x0000), as raw bytes. */
+    public byte[] readSzlList() {
+        return readSzl(0x0000, 0).payload();
+    }
+
+    public Szl.CpuInfo getCpuInfo() {
+        requireConnected();
+        return Szl.cpuInfo(readSzl(0x001C, 0).payload());
+    }
+
+    public Szl.CpInfo getCpInfo() {
+        requireConnected();
+        return Szl.cpInfo(readSzl(0x0131, 0x0001).payload());
+    }
+
+    public Szl.OrderCode getOrderCode() {
+        requireConnected();
+        return Szl.orderCode(readSzl(0x0011, 0).payload());
+    }
+
+    public Szl.Protection getProtection() {
+        requireConnected();
+        return Szl.protection(readSzl(0x0232, 0x0004).payload());
+    }
+
+    /** The diagnostic buffer, newest first (experimental). */
+    public List<DiagnosticEntry> readDiagnosticBuffer() {
+        return parseDiagnosticBuffer(Szl.diagnosticBufferRecords(readSzl(0x00A0, 0).payload()));
+    }
+
+    static List<DiagnosticEntry> parseDiagnosticBuffer(byte[] raw) {
+        List<DiagnosticEntry> entries = new ArrayList<>();
+        for (int offset = 0; offset + 20 <= raw.length; offset += 20) {
+            LocalDateTime ts;
+            try {
+                ts = bcdTimestamp(raw, offset + 12);
+            } catch (RuntimeException e) {
+                ts = null;
+            }
+            entries.add(new DiagnosticEntry(Protocol.u16(raw, offset), ts, Hex.encode(raw, offset + 2, 10)));
+        }
+        return entries;
+    }
+
+    private static LocalDateTime bcdTimestamp(byte[] d, int o) {
+        int year = bcd(d[o]);
+        year += year < 90 ? 2000 : 1900;
+        return LocalDateTime.of(year, bcd(d[o + 1]), bcd(d[o + 2]), bcd(d[o + 3]), bcd(d[o + 4]), bcd(d[o + 5]));
+    }
+
+    private static int bcd(byte b) {
+        return ((b & 0xFF) >> 4) * 10 + (b & 0x0F);
+    }
+
+    // ----- force ------------------------------------------------------------------------------------------------
+
+    private static void checkForce(Area area, int bit, String what) {
+        if (area != Area.PE && area != Area.PA) {
+            throw new IllegalArgumentException(what + " is only supported for PE (inputs) and PA (outputs), got "
+                    + area);
+        }
+        if (bit < 0 || bit > 7) {
+            throw new IllegalArgumentException("Bit must be 0-7, got " + bit);
+        }
+    }
+
+    /** Sets or clears one process-image bit by read-modify-write (not the CPU force table). */
+    public void forceBit(Area area, int byteOffset, int bit, boolean value) {
+        checkForce(area, bit, "Force");
+        byte[] current = readArea(area, 0, byteOffset, 1);
+        current[0] = (byte) (value ? current[0] | 1 << bit : current[0] & ~(1 << bit));
+        writeArea(area, 0, byteOffset, current);
+    }
+
+    /** Clears one process-image bit. */
+    public void cancelForce(Area area, int byteOffset, int bit) {
+        checkForce(area, bit, "Cancel force");
+        byte[] current = readArea(area, 0, byteOffset, 1);
+        current[0] = (byte) (current[0] & ~(1 << bit));
+        writeArea(area, 0, byteOffset, current);
+    }
+
+    /** The CPU force table (SZL 0x0025); empty when the CPU refuses it. */
+    public List<ForceEntry> readForceTable() {
+        requireConnected();
+        Szl szl;
+        try {
+            szl = readSzl(0x0025, 0);
+        } catch (S7ProtocolException e) {
+            return new ArrayList<>();
+        }
+        return parseForceTable(szl.payload());
+    }
+
+    static List<ForceEntry> parseForceTable(byte[] raw) {
+        List<ForceEntry> entries = new ArrayList<>();
+        for (int offset = 0; offset + 8 <= raw.length; offset += 8) {
+            entries.add(new ForceEntry(Protocol.u16(raw, offset), Protocol.u16(raw, offset + 2), raw[offset + 4] & 0xFF,
+                    raw[offset + 5] != 0));
+        }
+        return entries;
+    }
+
+    // ----- passwords and raw exchange ---------------------------------------------------------------------------
+
+    /** Unlocks a password-protected CPU for this session (at most eight ASCII characters). */
+    public int setSessionPassword(String password) {
+        requireConnected();
+        byte[] encoded = Protocol.encodePassword(password);
+        Response response = sendReceiveWithReconnect(() -> protocol.buildSetSessionPasswordRequest(encoded), true);
+        protocol.checkUserDataResponse(response, Protocol.GROUP_SECURITY, Protocol.SUB_SET_SESSION_PASSWORD, true);
+        return 0;
+    }
+
+    public int clearSessionPassword() {
+        requireConnected();
+        Response response = sendReceiveWithReconnect(protocol::buildClearSessionPasswordRequest, true);
+        protocol.checkUserDataResponse(response, Protocol.GROUP_SECURITY, Protocol.SUB_CLEAR_SESSION_PASSWORD, true);
+        return 0;
+    }
+
+    /** Sends a raw S7 PDU and returns the raw reply PDU. */
+    public byte[] isoExchangeBuffer(byte[] data) {
+        IsoTcpConnection conn = getConnection();
+        sendData(conn, data);
+        return receive(conn);
+    }
+
+    /** Human-readable text of a client error code. */
+    public String errorText(int errorCode) {
+        return ErrorCodes.clientErrorText(errorCode);
+    }
+}

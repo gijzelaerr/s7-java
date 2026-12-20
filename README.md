@@ -1,4 +1,90 @@
 # s7-java
 
-Unofficial pure Java implementation of the classic Siemens S7 protocol (S7-300/400, and PUT/GET access on
-S7-1200/1500), a port of [python-snap7](https://github.com/gijzelaerr/python-snap7).
+[![CI](https://github.com/gijzelaerr/s7-java/actions/workflows/ci.yml/badge.svg)](https://github.com/gijzelaerr/s7-java/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A pure-Java implementation of the classic Siemens S7 protocol (S7-300/400, and PUT/GET access on
+S7-1200/1500), ported from [python-snap7](https://github.com/gijzelaerr/python-snap7). It needs Java 17
+or newer and has no runtime dependencies. Its decoders are checked against the
+[s7-lean](https://github.com/gijzelaerr/s7-lean) conformance corpus and its requests byte for byte
+against python-snap7's.
+
+> [!WARNING]
+> This is an unofficial implementation, not a Siemens product, and it has been tested against the
+> python-snap7 emulator only. Use it only with an isolated, non-safety-critical controller.
+
+## Status
+
+The client is complete: area, multi-variable and optimized reads and writes, SZL, CPU state and
+control, clock, block lists and information, upload and download, block deletion, routed connections,
+session passwords, auto-reconnect, heartbeat and rate limiting. Still to come, as in python-snap7: typed
+DB getters and setters, tag addresses, the server emulator, LOGO!, Partner, PPI and PROFINET discovery.
+
+## Install
+
+Not on Maven Central yet. Build it with Maven:
+
+```console
+mvn -B install
+```
+
+## Quick start
+
+```java
+import io.github.gijzelaerr.s7.Client;
+
+try (Client client = new Client()) {
+    client.connect("192.168.1.10", 0, 1);
+    byte[] data = client.dbRead(1, 0, 4);
+    client.dbWrite(1, 0, new byte[] {1, 2, 3, 4});
+    System.out.println(client.getCpuState());
+}
+```
+
+`s7-cli` follows the command-line contract of s7-lean ([docs/CLI.md](https://github.com/gijzelaerr/s7-lean/blob/main/docs/CLI.md)):
+
+```console
+java -cp target/classes io.github.gijzelaerr.s7.Cli --host 192.168.1.10 --slot 1 read db 1 0 4
+```
+
+## Testing
+
+```console
+mvn -B verify                                   # unit tests and python-snap7 request vectors
+python integration/run.py                       # the client and s7-cli against the python-snap7 emulator
+git clone https://github.com/gijzelaerr/s7-lean .corpus && git -C .corpus checkout "$(cat CORPUS_PIN)"
+python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" \
+  java -cp target/classes io.github.gijzelaerr.s7.DecodeOracle
+```
+
+`SNAP7_PIN` names the python-snap7 commit CI installs; `integration/request_vectors.py` records its
+request bytes. `CORPUS_PIN` names the s7-lean commit and `CORPUS_KINDS` the corpus kinds the oracle
+answers.
+
+## Related projects
+
+This project is one of a family of open-source Siemens S7 libraries and tools:
+
+**Classic S7 (S7-300/400, and PUT/GET on S7-1200/1500)**
+
+- [python-snap7](https://github.com/gijzelaerr/python-snap7): Python client, server emulator and tools (`pip install python-snap7`).
+- [s7-lean](https://github.com/gijzelaerr/s7-lean): Lean 4 implementation with machine-checked codec properties; its conformance corpus checks python-snap7.
+
+**S7CommPlus (S7-1200/1500)**
+
+- [s7commplus-python](https://github.com/gijzelaerr/s7commplus-python): Python client and server emulator (`pip install s7commplus`); the behavioural reference for the other implementations.
+- [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean): Lean 4 implementation with machine-checked codec properties; its conformance corpus checks the other implementations.
+- [s7commplus-c](https://github.com/gijzelaerr/s7commplus-c): C11 client with a header-only C++17 wrapper.
+- [s7commplus-go](https://github.com/gijzelaerr/s7commplus-go): Go client.
+- [s7commplus-rust](https://github.com/gijzelaerr/s7commplus-rust): Rust client.
+- [s7commplus-java](https://github.com/gijzelaerr/s7commplus-java): Java client.
+
+**Applications, research and test material**
+
+- [ha-s7](https://github.com/gijzelaerr/ha-s7): Home Assistant integration built on python-snap7 and s7commplus-python.
+- [s7-ground-truth](https://github.com/gijzelaerr/s7-ground-truth): TIA Portal test project with expected values, for checking S7 client libraries against real PLCs.
+- [s7commplus-research](https://github.com/gijzelaerr/s7commplus-research): Research behind the V1 SessionKey implementation of s7commplus-python.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
