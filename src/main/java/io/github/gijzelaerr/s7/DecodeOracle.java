@@ -909,6 +909,13 @@ public final class DecodeOracle {
                 need(n, 2);
                 return szlRecord(hex(p.get(1)));
             }
+            case "value", "tagvalue", "tagencode", "tag", "noderender", "dbspec", "optimize" -> {
+                try {
+                    return modelKind(p);
+                } catch (OracleModels.Refused e) {
+                    throw new Reject();
+                }
+            }
             case "diagbuf" -> {
                 need(n, 2);
                 return diagnosticBuffer(hex(p.get(1)));
@@ -919,5 +926,116 @@ public final class DecodeOracle {
             }
             default -> throw new Reject();
         }
+    }
+
+    private static String text(String s) {
+        return Hex.encode(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String modelKind(List<String> p) throws OracleModels.Refused {
+        int n = p.size();
+        switch (p.get(0)) {
+            case "value" -> {
+                if (n != 3) {
+                    throw new OracleModels.Refused();
+                }
+                return verdict(OracleModels.value(p.get(1), OracleModels.hexOrRefuse(p.get(2))));
+            }
+            case "tagvalue" -> {
+                if (n != 5) {
+                    throw new OracleModels.Refused();
+                }
+                List<String> out = new ArrayList<>();
+                for (OracleModels.Scalar s : OracleModels.decodeTag(p.get(1), OracleModels.toNat(p.get(2)),
+                        OracleModels.toNat(p.get(3)), OracleModels.hexOrRefuse(p.get(4)))) {
+                    out.add(OracleModels.text(s));
+                }
+                return verdict(out);
+            }
+            case "tagencode" -> {
+                if (n != 6) {
+                    throw new OracleModels.Refused();
+                }
+                BigInteger count = OracleModels.toNat(p.get(2));
+                BigInteger bit = OracleModels.toNat(p.get(3));
+                byte[] current = OracleModels.hexOrRefuse(p.get(4));
+                List<OracleModels.Scalar> values = new ArrayList<>();
+                for (String v : p.get(5).split(",", -1)) {
+                    values.add(OracleModels.parseScalar(p.get(1), v));
+                }
+                return verdict(Hex.encode(OracleModels.encodeTag(p.get(1), count, bit, current, values)));
+            }
+            case "tag", "noderender" -> {
+                if (n != 3) {
+                    throw new OracleModels.Refused();
+                }
+                String address = OracleModels.utf8(OracleModels.hexOrRefuse(p.get(2)));
+                Object[] r = OracleModels.parseTag(address, p.get(1).equals("1"));
+                OracleModels.LTag t = (OracleModels.LTag) r[1];
+                if (p.get(0).equals("noderender")) {
+                    String rendered = OracleModels.renderNodeS7(t);
+                    if (rendered == null) {
+                        throw new OracleModels.Refused();
+                    }
+                    return verdict(text(rendered));
+                }
+                return verdict((String) r[0], t.area(), t.db().toString(), t.offset().toString(), t.bit().toString(),
+                        text(t.datatype()), t.count().toString(), text(OracleModels.renderPlc4x(t)));
+            }
+            case "dbspec" -> {
+                if (n != 2) {
+                    throw new OracleModels.Refused();
+                }
+                String spec = OracleModels.utf8(OracleModels.hexOrRefuse(p.get(1)));
+                List<String> out = new ArrayList<>();
+                for (OracleModels.Entry e : OracleModels.parseSpecification(spec)) {
+                    out.add(dash(e.name()) + ":" + dash(e.index()) + ":" + dash(e.type()) + ":" + OracleModels.rowOffset(e));
+                }
+                return verdict(out);
+            }
+            default -> {
+                if (n != 6) {
+                    throw new OracleModels.Refused();
+                }
+                long g = clamp(OracleModels.toNat(p.get(1)));
+                long m = clamp(OracleModels.toNat(p.get(2)));
+                long pdu = clamp(OracleModels.toNat(p.get(3)));
+                long k = clamp(OracleModels.toNat(p.get(4)));
+                List<OracleModels.Item> items = new ArrayList<>();
+                if (!p.get(5).equals("-")) {
+                    String[] specs = p.get(5).split(",", -1);
+                    for (int i = 0; i < specs.length; i++) {
+                        String[] f = specs[i].split("\\.", -1);
+                        if (f.length != 5) {
+                            throw new OracleModels.Refused();
+                        }
+                        items.add(new OracleModels.Item(clamp(OracleModels.toNat(f[0])), clamp(OracleModels.toNat(f[1])),
+                                clamp(OracleModels.toNat(f[2])), clamp(OracleModels.toNat(f[3])),
+                                clamp(OracleModels.toNat(f[4])), i));
+                    }
+                }
+                List<String> out = new ArrayList<>();
+                for (List<OracleModels.Block> packet : OracleModels.plan(g, m, pdu, k, items)) {
+                    List<String> blocks = new ArrayList<>();
+                    for (OracleModels.Block b : packet) {
+                        List<String> idx = new ArrayList<>();
+                        for (OracleModels.Item it : b.items()) {
+                            idx.add(Integer.toString(it.index()));
+                        }
+                        blocks.add(b.area() + "." + b.db() + "." + b.start() + "." + b.length() + "." + String.join("+", idx));
+                    }
+                    out.add(String.join("/", blocks));
+                }
+                return verdict(out);
+            }
+        }
+    }
+
+    private static String dash(String s) {
+        return s.isEmpty() ? "-" : text(s);
+    }
+
+    private static long clamp(BigInteger n) {
+        return n.bitLength() < 50 ? n.longValue() : 1L << 50;
     }
 }

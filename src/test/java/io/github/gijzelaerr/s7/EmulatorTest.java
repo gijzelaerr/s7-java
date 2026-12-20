@@ -50,6 +50,19 @@ class EmulatorTest {
     }
 
     @Test
+    void readsAndWritesTypedTags() {
+        assertEquals(0, client.writeTag("DB2:30000:INT", -1234));
+        assertEquals(-1234, client.readTag("DB2:30000:INT"));
+        client.writeTag("DB2.DBX30002.5:BOOL", true);
+        assertEquals(true, client.readTag("DB2.DBX30002.5:BOOL"));
+        assertEquals(32, client.dbRead(2, 30002, 1)[0]);
+        client.dbWriteReal(2, 30004, 1.5f);
+        assertEquals(1.5f, client.dbReadReal(2, 30004));
+        java.util.List<Object> values = client.readTags(java.util.List.of("DB2:30000:INT", "DB2:30004:REAL"));
+        assertEquals(java.util.List.of(-1234, 1.5f), values);
+    }
+
+    @Test
     void splitsTransfersLargerThanAPdu() {
         byte[] data = new byte[5000];
         for (int i = 0; i < data.length; i++) {

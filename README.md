@@ -17,8 +17,10 @@ against python-snap7's.
 
 The client is complete: area, multi-variable and optimized reads and writes, SZL, CPU state and
 control, clock, block lists and information, upload and download, block deletion, routed connections,
-session passwords, auto-reconnect, heartbeat and rate limiting. Still to come, as in python-snap7: typed
-DB getters and setters, tag addresses, the server emulator, LOGO!, Partner, PPI and PROFINET discovery.
+session passwords, auto-reconnect, heartbeat and rate limiting. Typed values (`Util`, the `dbReadInt` family,
+`dbReadArray`), tag addresses in PLC4X and nodeS7 syntax (`Tags`, `readTag`, `writeTag`, `readTags`, CSV, JSON
+and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow python-snap7. Still to come: the
+server emulator, LOGO!, Partner, PPI and PROFINET discovery.
 
 ## Install
 
