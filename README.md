@@ -19,8 +19,10 @@ The client is complete: area, multi-variable and optimized reads and writes, SZL
 control, clock, block lists and information, upload and download, block deletion, routed connections,
 session passwords, auto-reconnect, heartbeat and rate limiting. Typed values (`Util`, the `dbReadInt` family,
 `dbReadArray`), tag addresses in PLC4X and nodeS7 syntax (`Tags`, `readTag`, `writeTag`, `readTags`, CSV, JSON
-and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow python-snap7. Still to come: the
-server emulator, LOGO!, Partner, PPI and PROFINET discovery.
+and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow python-snap7. LOGO! (`Logo`),
+peer-to-peer BSEND/USEND (`Partner`, `PartnerFrames`), S7-200 PPI over a serial port you open (`Ppi`) and
+PROFINET DCP discovery over a raw-frame connection you supply (`Discovery`) are there too. Still to come: the
+server emulator.
 
 ## Install
 

@@ -909,6 +909,14 @@ public final class DecodeOracle {
                 need(n, 2);
                 return szlRecord(hex(p.get(1)));
             }
+            case "logo", "logowrite", "partner", "partnerack", "usend", "bsendrecv", "ppiframe", "ppiread", "ppiencode",
+                    "ppiexchange", "ppireq", "dcpidentify", "dcpresponse" -> {
+                try {
+                    return PeerKinds.answer(p);
+                } catch (OracleModels.Refused | RuntimeException e) {
+                    throw new Reject();
+                }
+            }
             case "value", "tagvalue", "tagencode", "tag", "noderender", "dbspec", "optimize" -> {
                 try {
                     return modelKind(p);
