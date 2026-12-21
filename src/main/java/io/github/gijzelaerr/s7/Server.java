@@ -3,15 +3,21 @@ package io.github.gijzelaerr.s7;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -34,11 +40,271 @@ public final class Server implements AutoCloseable {
 
     private final List<ServerJobs.MemArea> mem = new ArrayList<>();
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+    private final Set<Thread> workers = ConcurrentHashMap.newKeySet();
     private int cpu = ServerJobs.CPU_RUN;
     private ServerSocket listener;
     private Thread acceptThread;
     private Supplier<LocalDateTime> clock = LocalDateTime::now;
     private int idleTimeoutMs;
+
+    // ----- native Snap7's events, masks, area locks, read/write callback and client limit ----------------------------
+
+    /** Event codes, as python-snap7's server reports them (native Snap7's {@code evc*} values). */
+    public static final int EVC_SERVER_STARTED = 0x00000001;
+    public static final int EVC_SERVER_STOPPED = 0x00000002;
+    public static final int EVC_LISTENER_CANNOT_START = 0x00000004;
+    public static final int EVC_CLIENT_ADDED = 0x00000008;
+    public static final int EVC_CLIENT_NO_ROOM = 0x00000020;
+    public static final int EVC_CLIENT_EXCEPTION = 0x00000040;
+    public static final int EVC_CLIENT_DISCONNECTED = 0x00000080;
+    public static final int EVC_DATA_READ = 0x00020000;
+    public static final int EVC_DATA_WRITE = 0x00040000;
+
+    /** python-snap7's {@code SrvArea} codes, which data events carry in {@code param1} (not the wire area codes). */
+    public static final int SRV_AREA_PE = 0;
+    public static final int SRV_AREA_PA = 1;
+    public static final int SRV_AREA_MK = 2;
+    public static final int SRV_AREA_CT = 3;
+    public static final int SRV_AREA_TM = 4;
+    public static final int SRV_AREA_DB = 5;
+
+    /** The client limit a new server starts with, python-snap7's default. */
+    public static final int DEFAULT_MAX_CLIENTS = 64;
+
+    private static final int QUEUE_CAPACITY = 1024;
+
+    /** Which mask: the event mask filters the events callback, the log mask the event queue. */
+    public enum MaskKind {
+        EVENT,
+        LOG
+    }
+
+    /**
+     * One server event (Snap7's {@code TSrvEvent}). {@code sender} is the client's IPv4 address as a number (0 for
+     * the server's own events). A data event ({@link #EVC_DATA_READ}, {@link #EVC_DATA_WRITE}: an item a client read
+     * or wrote successfully) has {@code param1} the {@code SrvArea} code, {@code param2} the DB number, {@code param3}
+     * the first byte and {@code param4} the size in bytes.
+     */
+    public record Event(Instant time, long sender, int code, int retCode, int param1, int param2, int param3,
+            int param4) {
+
+        /** python-snap7's text for the event ({@code Srv_EventText}). */
+        public String text() {
+            return eventText(code);
+        }
+    }
+
+    /** python-snap7's text for an event code ({@code Srv_EventText}). */
+    public static String eventText(int code) {
+        return switch (code) {
+            case EVC_SERVER_STARTED -> "Server started";
+            case EVC_SERVER_STOPPED -> "Server stopped";
+            case EVC_LISTENER_CANNOT_START -> "Listener cannot start";
+            case EVC_CLIENT_ADDED -> "Client connected";
+            case EVC_CLIENT_NO_ROOM -> "Client rejected: no room";
+            case EVC_CLIENT_EXCEPTION -> "Client exception";
+            case EVC_CLIENT_DISCONNECTED -> "Client disconnected";
+            case EVC_DATA_READ -> "Read operation completed";
+            case EVC_DATA_WRITE -> "Write operation completed";
+            default -> String.format("Event code: 0x%06x", code);
+        };
+    }
+
+    /**
+     * One item a client read or wrote, or tried to: the wire area code, the DB number (0 for the other areas), the
+     * first byte, the bit of a BIT item, the size in bytes, the word length and the return code (0xFF: success).
+     */
+    public record Access(boolean write, int area, int index, int start, int bit, int size, int wordLen, int result) {
+    }
+
+    /**
+     * Serves a client's read or write item instead of the registered areas: a read fills {@code data} (for a BIT item,
+     * the whole byte at {@code start}; the server takes the bit), a write gets the bytes (for a BIT item, one byte
+     * holding 0 or 1). It returns true when it served the item, false to answer "object does not exist".
+     */
+    @FunctionalInterface
+    public interface RwAreaCallback {
+        boolean serve(long sender, Access access, byte[] data);
+    }
+
+    private final Object callbackLock = new Object();
+    private final Object eventLock = new Object();
+    private final Object rwLock = new Object();
+    private final ArrayDeque<Event> queue = new ArrayDeque<>();
+    private int eventMask = 0xFFFFFFFF;
+    private int logMask = 0xFFFFFFFF;
+    private Consumer<Event> onEvent;
+    private Consumer<Event> onRead;
+    private RwAreaCallback onRw;
+    private final Set<Long> locked = new HashSet<>();
+    private volatile int maxClients = DEFAULT_MAX_CLIENTS;
+
+    private static int srvArea(int code) {
+        return switch (code) {
+            case 0x81 -> SRV_AREA_PE;
+            case 0x82 -> SRV_AREA_PA;
+            case 0x83 -> SRV_AREA_MK;
+            case 0x1C -> SRV_AREA_CT;
+            case 0x1D -> SRV_AREA_TM;
+            default -> SRV_AREA_DB;
+        };
+    }
+
+    private static long areaKey(int code, int index) {
+        return (long) code << 32 | (index & 0xFFFFFFFFL);
+    }
+
+    private static long senderOf(Socket s) {
+        InetAddress a = s.getInetAddress();
+        if (!(a instanceof Inet4Address)) {
+            return 0;
+        }
+        byte[] b = a.getAddress();
+        return (b[0] & 0xFFL) << 24 | (b[1] & 0xFFL) << 16 | (b[2] & 0xFFL) << 8 | b[3] & 0xFFL;
+    }
+
+    /** Queues an event (if it passes the log mask) and gives it to the callbacks, one event at a time. */
+    private void emit(Event e) {
+        synchronized (callbackLock) {
+            Consumer<Event> toEvent;
+            Consumer<Event> toRead;
+            synchronized (eventLock) {
+                if ((e.code & logMask) != 0) {
+                    if (queue.size() == QUEUE_CAPACITY) {
+                        queue.removeFirst();
+                    }
+                    queue.addLast(e);
+                }
+                toEvent = (e.code & eventMask) != 0 ? onEvent : null;
+                toRead = e.code == EVC_DATA_READ ? onRead : null;
+            }
+            try {
+                if (toRead != null) {
+                    toRead.accept(e);
+                }
+                if (toEvent != null) {
+                    toEvent.accept(e);
+                }
+            } catch (RuntimeException ex) {
+                LOG.log(Level.WARNING, "server event callback failed", ex);
+            }
+        }
+    }
+
+    private void emit(int code, long sender) {
+        emit(new Event(Instant.now(), sender, code, 0, 0, 0, 0, 0));
+    }
+
+    /**
+     * Sets the function every event that passes the event mask is given to ({@code Srv_SetEventsCallback});
+     * {@code null} removes it. It runs on a server thread, one event at a time, and may call the server's other
+     * methods but not set a callback. Once this returns, the callback it replaced is not running.
+     */
+    public void setEventsCallback(Consumer<Event> callback) {
+        synchronized (callbackLock) {
+            synchronized (eventLock) {
+                onEvent = callback;
+            }
+        }
+    }
+
+    /** Sets the function every data read event is given to, whatever the masks ({@code Srv_SetReadEventsCallback}). */
+    public void setReadEventsCallback(Consumer<Event> callback) {
+        synchronized (callbackLock) {
+            synchronized (eventLock) {
+                onRead = callback;
+            }
+        }
+    }
+
+    /** Takes the oldest event of the queue ({@code Srv_PickEvent}); it keeps the last 1024 that passed the log mask. */
+    public Optional<Event> pickEvent() {
+        synchronized (eventLock) {
+            return Optional.ofNullable(queue.pollFirst());
+        }
+    }
+
+    /** Empties the event queue ({@code Srv_ClearEvents}). */
+    public void clearEvents() {
+        synchronized (eventLock) {
+            queue.clear();
+        }
+    }
+
+    /** The event or log mask; both start as 0xFFFFFFFF. An event passes when its code and the mask share a bit. */
+    public int getMask(MaskKind kind) {
+        synchronized (eventLock) {
+            return kind == MaskKind.EVENT ? eventMask : logMask;
+        }
+    }
+
+    /** Sets the event or log mask ({@code Srv_SetMask}). */
+    public void setMask(MaskKind kind, int mask) {
+        synchronized (eventLock) {
+            if (kind == MaskKind.EVENT) {
+                eventMask = mask;
+            } else {
+                logMask = mask;
+            }
+        }
+    }
+
+    /**
+     * Holds off client reads and writes of a registered area until {@link #unlockArea} ({@code Srv_LockArea}), for
+     * example to change several values with {@link #setArea} at once. It waits while a client request or another
+     * thread holds the area.
+     *
+     * @return false when the area is not registered
+     */
+    public synchronized boolean lockArea(Area area, int index) {
+        long key = areaKey(area.code(), index);
+        while (locked.contains(key)) {
+            try {
+                wait();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new S7Exception("Interrupted while waiting for an area lock", e);
+            }
+        }
+        if (ServerJobs.lookup(mem, area.code(), index) == null) {
+            return false;
+        }
+        locked.add(key);
+        return true;
+    }
+
+    /** Releases an area {@link #lockArea} locked ({@code Srv_UnlockArea}); false when it was not locked. */
+    public synchronized boolean unlockArea(Area area, int index) {
+        boolean released = locked.remove(areaKey(area.code(), index));
+        if (released) {
+            notifyAll();
+        }
+        return released;
+    }
+
+    /**
+     * Serves every read and write item with {@code callback} instead of the registered areas
+     * ({@code Srv_SetRWAreaCallback}); {@code null} goes back to the areas. It runs on a server thread, one call at a
+     * time, and may call the server's other methods but not this one. Area locks do not apply while it is set.
+     */
+    public void setRwAreaCallback(RwAreaCallback callback) {
+        synchronized (rwLock) {
+            onRw = callback;
+        }
+    }
+
+    /**
+     * Sets the number of clients served at once; one more is refused with an {@link #EVC_CLIENT_NO_ROOM} event.
+     * Starts as {@link #DEFAULT_MAX_CLIENTS}.
+     *
+     * @throws IllegalArgumentException for less than 1
+     */
+    public void setMaxClients(int n) {
+        if (n < 1) {
+            throw new IllegalArgumentException("at least one client: " + n);
+        }
+        maxClients = n;
+    }
 
     /** Registers a memory area; {@code index} is the DB number (0 for the other areas). The server keeps a copy. */
     public synchronized void registerArea(Area area, int index, byte[] data) {
@@ -107,7 +373,24 @@ public final class Server implements AutoCloseable {
      *
      * @return the port it listens on
      */
-    public synchronized int start(String host, int port) {
+    public int start(String host, int port) {
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        int bound;
+        try {
+            bound = listen(host, port, started);
+        } catch (S7ConnectionException e) {
+            emit(EVC_LISTENER_CANNOT_START, 0);
+            throw e;
+        }
+        try {
+            started.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return bound;
+    }
+
+    private synchronized int listen(String host, int port, java.util.concurrent.CountDownLatch started) {
         if (listener != null) {
             throw new IllegalStateException("the server is already running");
         }
@@ -120,7 +403,11 @@ public final class Server implements AutoCloseable {
             throw new S7ConnectionException("Server start failed: " + e.getMessage(), e);
         }
         ServerSocket ss = listener;
-        acceptThread = new Thread(() -> acceptLoop(ss), "s7-server-accept");
+        acceptThread = new Thread(() -> {
+            emit(EVC_SERVER_STARTED, 0);
+            started.countDown();
+            acceptLoop(ss);
+        }, "s7-server-accept");
         acceptThread.setDaemon(true);
         acceptThread.start();
         return ss.getLocalPort();
@@ -153,6 +440,16 @@ public final class Server implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
         }
+        for (Thread w : workers) {
+            try {
+                w.join(5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (ss != null) {
+            emit(EVC_SERVER_STOPPED, 0);
+        }
     }
 
     @Override
@@ -168,16 +465,28 @@ public final class Server implements AutoCloseable {
             } catch (IOException e) {
                 return;
             }
+            long sender = senderOf(s);
+            if (clients.size() >= maxClients) {
+                emit(EVC_CLIENT_NO_ROOM, sender);
+                closeQuietly(s);
+                continue;
+            }
             clients.add(s);
+            emit(EVC_CLIENT_ADDED, sender);
             Thread t = new Thread(() -> {
                 try {
-                    handleClient(s);
+                    if (!handleClient(s, sender)) {
+                        emit(EVC_CLIENT_EXCEPTION, sender);
+                    }
                 } finally {
                     clients.remove(s);
                     closeQuietly(s);
+                    emit(EVC_CLIENT_DISCONNECTED, sender);
+                    workers.remove(Thread.currentThread());
                 }
             }, "s7-server-client");
             t.setDaemon(true);
+            workers.add(t);
             t.start();
         }
     }
@@ -196,7 +505,8 @@ public final class Server implements AutoCloseable {
                 t.getSecond(), t.getNano() / 1_000_000, t.getDayOfWeek().getValue() % 7 + 1);
     }
 
-    private void handleClient(Socket socket) {
+    /** Serves a client until it leaves; false when the connection failed. */
+    private boolean handleClient(Socket socket, long sender) {
         try {
             socket.setTcpNoDelay(true);
             int timeout;
@@ -218,7 +528,7 @@ public final class Server implements AutoCloseable {
             ServerJobs.Iso c = payload == null ? null : ServerJobs.Iso.parseCr(payload);
             byte[] cc = c == null ? null : c.ccBytes();
             if (cc == null) {
-                return;
+                return true;
             }
             out.write(cc);
             out.flush();
@@ -230,19 +540,17 @@ public final class Server implements AutoCloseable {
                         out.write(r.dc());
                         out.flush();
                     }
-                    return;
+                    return true;
                 }
-                ServerJobs.Clock now = now();
-                List<byte[]> frames;
-                synchronized (this) {
-                    ServerJobs.State state = new ServerJobs.State(cpu, mem, session);
-                    frames = ServerJobs.serve(now, state, r.pdu());
-                    cpu = state.cpu;
+                List<Event> pending = new ArrayList<>();
+                List<byte[]> frames = servePdu(session, r.pdu(), sender, pending);
+                for (Event e : pending) {
+                    emit(e);
                 }
                 for (byte[] f : frames) {
                     byte[] b = ServerJobs.sendFrame(f);
                     if (b == null) {
-                        return;
+                        return true;
                     }
                     out.write(b);
                 }
@@ -250,6 +558,61 @@ public final class Server implements AutoCloseable {
             }
         } catch (IOException e) {
             LOG.log(Level.FINE, "S7 client connection ended", e);
+            return false;
         }
+    }
+
+    /**
+     * Serves one PDU: with the read/write area callback when one is set and the PDU is a read or write job, else
+     * from the areas once no item's area is locked. Data events go to {@code pending}.
+     */
+    private List<byte[]> servePdu(ServerJobs.Session session, byte[] pdu, long sender, List<Event> pending) {
+        ServerJobs.Clock now = now();
+        List<int[]> areas = ServerJobs.itemAreas(pdu);
+        if (!areas.isEmpty()) {
+            synchronized (rwLock) {
+                RwAreaCallback rw = onRw;
+                if (rw != null) {
+                    ServerJobs.State state = new ServerJobs.State(0, new ArrayList<>(), session, hooks(sender, rw, pending));
+                    return ServerJobs.serve(now, state, pdu);
+                }
+            }
+        }
+        synchronized (this) {
+            while (areas.stream().anyMatch(a -> locked.contains(areaKey(a[0], a[1])))) {
+                try {
+                    wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return List.of();
+                }
+            }
+            ServerJobs.State state = new ServerJobs.State(cpu, mem, session, hooks(sender, null, pending));
+            List<byte[]> frames = ServerJobs.serve(now, state, pdu);
+            cpu = state.cpu;
+            return frames;
+        }
+    }
+
+    private static ServerJobs.Hooks hooks(long sender, RwAreaCallback rw, List<Event> pending) {
+        return new ServerJobs.Hooks() {
+            @Override
+            public boolean servesItems() {
+                return rw != null;
+            }
+
+            @Override
+            public boolean rw(Access access, byte[] data) {
+                return rw != null && rw.serve(sender, access, data);
+            }
+
+            @Override
+            public void after(Access a) {
+                if (a.result() == 0xFF) {
+                    pending.add(new Event(Instant.now(), sender, a.write() ? EVC_DATA_WRITE : EVC_DATA_READ, 0,
+                            srvArea(a.area()), a.index() & 0xFFFF, a.start() & 0xFFFF, a.size() & 0xFFFF));
+                }
+            }
+        };
     }
 }

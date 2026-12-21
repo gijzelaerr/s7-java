@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Native Snap7 features: asynchronous calls (`asDbRead` and the other `as*` methods return a `CompletableFuture`;
+  `asJob` for any other operation; `setAsCallback`, `checkAsCompletion`, `waitAsCompletion`).
+- `getPgBlockInfo` (and the new static `Client.pgBlockInfo`) reads native Snap7's `Cli_GetPgBlockInfo` layout: the
+  header's flags, language, sub-block type, dates, local data and SBB lengths and the footer's author, family and
+  name. It now throws `S7ProtocolException` for bytes that are not a whole block, where it returned zeros before.
+- Server: Snap7's event set and queue (`setEventsCallback`, `setReadEventsCallback`, `pickEvent`, `clearEvents`,
+  `Event.text`), event and log masks (`getMask`, `setMask`), `lockArea`/`unlockArea`, `setRwAreaCallback` and
+  `setMaxClients`.
 - Server: SZL 0x0000 lists its IDs with the SZL header and SZL 0x00A0 returns one diagnostic buffer entry, as
   native Snap7's client expects.
 - Server: an uploaded block ends with Snap7's 56-byte footer, so Snap7's `Cli_GetPgBlockInfo` and `Cli_Download`

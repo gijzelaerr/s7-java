@@ -8,7 +8,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -70,7 +74,10 @@ public class Client implements AutoCloseable {
     protected int remoteTsap = 0x0102;
     protected byte[] remoteTsapBytes;
     protected int connectionType = 1;
-    private int execTime;
+    private volatile int execTime;
+    private final Object asLock = new Object();
+    private java.util.function.BiConsumer<AsyncOp, Throwable> asCallback;
+    private CompletableFuture<?> asJob;
     private final Map<Parameter, Integer> params = new HashMap<>();
 
     private int multiReadMaxGap = 5;
@@ -232,6 +239,7 @@ public class Client implements AutoCloseable {
         return pduLength;
     }
 
+    /** How long the last operation (or the whole last asynchronous job) took, in milliseconds ({@code Cli_GetExecTime}). */
     public int getExecTime() {
         return execTime;
     }
@@ -1318,16 +1326,39 @@ public class Client implements AutoCloseable {
         return protocol.parseGetBlockInfo(response);
     }
 
-    /** The block info of a block's own bytes (an uploaded block). */
+    /**
+     * The block info of a whole block as {@link #fullUpload} returns it, without a PLC (native Snap7's
+     * {@code Cli_GetPgBlockInfo}): the 36-byte compact header, whose load size must equal the block's length, the MC7
+     * code and the 56-byte footer with the author, family and name (8 bytes each). The block type and sub block type
+     * are both the header's sub-block type (0x0A for a DB), as Snap7 reports it; the checksum and version are 0, as
+     * Snap7 leaves them; the dates are the header's raw six bytes.
+     *
+     * @throws S7ProtocolException when the bytes are not a whole block
+     */
     public BlockInfo getPgBlockInfo(byte[] data) {
+        return pgBlockInfo(data);
+    }
+
+    /** {@link #getPgBlockInfo}, without a client. */
+    public static BlockInfo pgBlockInfo(byte[] data) {
         if (data.length < 36) {
-            byte[] none = new byte[0];
-            return new BlockInfo(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, none, none, none, none, none, 0);
+            throw new S7ProtocolException("A block has a 36-byte header: " + data.length + " bytes");
         }
-        byte[] date = Protocol.ascii("2019/06/27");
-        return new BlockInfo(data[5] & 0xFF, Protocol.u16(data, 6), data[4] & 0xFF, 0, (int) Protocol.u32(data, 8),
-                (int) Protocol.u32(data, 12), 0, (int) Protocol.u32(data, 28), Protocol.u16(data, 32),
-                data[34] & 0xFF, date, date, new byte[0], new byte[0], new byte[0], 0);
+        long load = Protocol.u32(data, 8);
+        if (load != data.length) {
+            throw new S7ProtocolException("Block header gives a load size of " + load + " for " + data.length + " bytes");
+        }
+        int mc7 = Protocol.u16(data, 34);
+        if (36 + mc7 + 56 > data.length) {
+            throw new S7ProtocolException("MC7 code of " + mc7 + " bytes leaves no room for the footer");
+        }
+        int footer = data.length - 56;
+        int subType = data[5] & 0xFF;
+        return new BlockInfo(subType, Protocol.u16(data, 6), data[4] & 0xFF, data[3] & 0xFF, mc7, data.length,
+                Protocol.u16(data, 32), Protocol.u16(data, 28), 0, 0, Arrays.copyOfRange(data, 16, 22),
+                Arrays.copyOfRange(data, 22, 28), Arrays.copyOfRange(data, footer + 20, footer + 28),
+                Arrays.copyOfRange(data, footer + 28, footer + 36), Arrays.copyOfRange(data, footer + 36, footer + 44),
+                subType);
     }
 
     /**
@@ -1669,4 +1700,227 @@ public class Client implements AutoCloseable {
     public String errorText(int errorCode) {
         return ErrorCodes.clientErrorText(errorCode);
     }
+
+    // ----- asynchronous jobs (native Snap7's Cli_As* calls) -------------------------------------------------------
+
+    /**
+     * Sets the function called on the job's thread when an asynchronous job completes, with its operation and its
+     * exception ({@code null} on success), as {@code Cli_SetAsCallback}; {@code null} removes it.
+     */
+    public void setAsCallback(java.util.function.BiConsumer<AsyncOp, Throwable> callback) {
+        synchronized (asLock) {
+            asCallback = callback;
+        }
+    }
+
+    /**
+     * Runs {@code body} as an asynchronous job of operation {@code op} on a thread of its own: the building block of
+     * the {@code as*} methods. As in Snap7, a client runs one job at a time, and other threads should not use it
+     * while the job runs.
+     *
+     * @throws IllegalStateException while another job is pending
+     */
+    public <T> CompletableFuture<T> asJob(AsyncOp op, Supplier<T> body) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        synchronized (asLock) {
+            if (asJob != null && !asJob.isDone()) {
+                throw new IllegalStateException("an asynchronous job is pending");
+            }
+            asJob = future;
+        }
+        Thread t = new Thread(() -> {
+            long began = System.nanoTime();
+            T value = null;
+            Throwable error = null;
+            try {
+                value = body.get();
+            } catch (Throwable e) {
+                error = e;
+            }
+            execTime = (int) ((System.nanoTime() - began) / 1_000_000);
+            java.util.function.BiConsumer<AsyncOp, Throwable> callback;
+            synchronized (asLock) {
+                callback = asCallback;
+            }
+            if (callback != null) {
+                try {
+                    callback.accept(op, error);
+                } catch (RuntimeException e) {
+                    LOG.log(Level.WARNING, "asynchronous job callback failed", e);
+                }
+            }
+            if (error != null) {
+                future.completeExceptionally(error);
+            } else {
+                future.complete(value);
+            }
+        }, "s7-client-job");
+        t.setDaemon(true);
+        t.start();
+        return future;
+    }
+
+    /** Whether the last asynchronous job has completed, or none was started ({@code Cli_CheckAsCompletion}). */
+    public boolean checkAsCompletion() {
+        synchronized (asLock) {
+            return asJob == null || asJob.isDone();
+        }
+    }
+
+    /**
+     * Waits at most {@code timeoutMs} for the last asynchronous job ({@code Cli_WaitAsCompletion}).
+     *
+     * @throws S7TimeoutException when it is still running
+     * @throws S7Exception the job's failure
+     */
+    public void waitAsCompletion(int timeoutMs) {
+        CompletableFuture<?> job;
+        synchronized (asLock) {
+            job = asJob;
+        }
+        if (job == null) {
+            return;
+        }
+        try {
+            job.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new S7TimeoutException("Asynchronous job still running after " + timeoutMs + " ms");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new S7Exception("Interrupted while waiting for an asynchronous job", e);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException r) {
+                throw r;
+            }
+            throw new S7Exception("Asynchronous job failed", e.getCause());
+        }
+    }
+
+    /** {@link #readArea} as an asynchronous job ({@code Cli_AsReadArea}). */
+    public CompletableFuture<byte[]> asReadArea(Area area, int dbNumber, int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> readArea(area, dbNumber, start, size));
+    }
+
+    /** {@link #writeArea} as an asynchronous job ({@code Cli_AsWriteArea}). */
+    public CompletableFuture<Integer> asWriteArea(Area area, int dbNumber, int start, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> writeArea(area, dbNumber, start, copy));
+    }
+
+    /** {@code Cli_AsDBRead}. */
+    public CompletableFuture<byte[]> asDbRead(int dbNumber, int start, int size) {
+        return asReadArea(Area.DB, dbNumber, start, size);
+    }
+
+    /** {@code Cli_AsDBWrite}. */
+    public CompletableFuture<Integer> asDbWrite(int dbNumber, int start, byte[] data) {
+        return asWriteArea(Area.DB, dbNumber, start, data);
+    }
+
+    /** {@code Cli_AsEBRead} (process inputs). */
+    public CompletableFuture<byte[]> asEbRead(int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> ebRead(start, size));
+    }
+
+    /** {@code Cli_AsEBWrite}. */
+    public CompletableFuture<Integer> asEbWrite(int start, int size, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> ebWrite(start, size, copy));
+    }
+
+    /** {@code Cli_AsABRead} (process outputs). */
+    public CompletableFuture<byte[]> asAbRead(int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> abRead(start, size));
+    }
+
+    /** {@code Cli_AsABWrite}. */
+    public CompletableFuture<Integer> asAbWrite(int start, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> abWrite(start, copy));
+    }
+
+    /** {@code Cli_AsMBRead} (merkers). */
+    public CompletableFuture<byte[]> asMbRead(int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> mbRead(start, size));
+    }
+
+    /** {@code Cli_AsMBWrite}. */
+    public CompletableFuture<Integer> asMbWrite(int start, int size, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> mbWrite(start, size, copy));
+    }
+
+    /** {@code Cli_AsTMRead}. */
+    public CompletableFuture<byte[]> asTmRead(int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> tmRead(start, size));
+    }
+
+    /** {@code Cli_AsTMWrite}. */
+    public CompletableFuture<Integer> asTmWrite(int start, int size, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> tmWrite(start, size, copy));
+    }
+
+    /** {@code Cli_AsCTRead}. */
+    public CompletableFuture<byte[]> asCtRead(int start, int size) {
+        return asJob(AsyncOp.READ_AREA, () -> ctRead(start, size));
+    }
+
+    /** {@code Cli_AsCTWrite}. */
+    public CompletableFuture<Integer> asCtWrite(int start, int size, byte[] data) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.WRITE_AREA, () -> ctWrite(start, size, copy));
+    }
+
+    /** {@link #dbGet} as an asynchronous job ({@code Cli_AsDBGet}). */
+    public CompletableFuture<byte[]> asDbGet(int dbNumber, int size) {
+        return asJob(AsyncOp.DB_GET, () -> dbGet(dbNumber, size));
+    }
+
+    /** {@link #dbFill} as an asynchronous job ({@code Cli_AsDBFill}). */
+    public CompletableFuture<Integer> asDbFill(int dbNumber, int filler, int size) {
+        return asJob(AsyncOp.DB_FILL, () -> dbFill(dbNumber, filler, size));
+    }
+
+    /** {@link #readSzl} as an asynchronous job ({@code Cli_AsReadSZL}). */
+    public CompletableFuture<Szl> asReadSzl(int szlId, int index) {
+        return asJob(AsyncOp.READ_SZL, () -> readSzl(szlId, index));
+    }
+
+    /** {@link #readSzlList} as an asynchronous job ({@code Cli_AsReadSZLList}). */
+    public CompletableFuture<byte[]> asReadSzlList() {
+        return asJob(AsyncOp.READ_SZL_LIST, this::readSzlList);
+    }
+
+    /** {@link #listBlocksOfType} as an asynchronous job ({@code Cli_AsListBlocksOfType}). */
+    public CompletableFuture<List<Integer>> asListBlocksOfType(Block blockType, int maxCount) {
+        return asJob(AsyncOp.LIST_BLOCKS_OF_TYPE, () -> listBlocksOfType(blockType, maxCount));
+    }
+
+    /** {@link #fullUpload} as an asynchronous job ({@code Cli_AsFullUpload}). */
+    public CompletableFuture<byte[]> asFullUpload(Block blockType, int blockNum) {
+        return asJob(AsyncOp.UPLOAD, () -> fullUpload(blockType, blockNum));
+    }
+
+    /** {@link #upload} as an asynchronous job ({@code Cli_AsUpload}). */
+    public CompletableFuture<byte[]> asUpload(int blockNum) {
+        return asJob(AsyncOp.UPLOAD, () -> upload(blockNum));
+    }
+
+    /** {@link #download} as an asynchronous job ({@code Cli_AsDownload}). */
+    public CompletableFuture<Integer> asDownload(byte[] data, int blockNum) {
+        byte[] copy = data.clone();
+        return asJob(AsyncOp.DOWNLOAD, () -> download(copy, blockNum));
+    }
+
+    /** {@link #copyRamToRom} as an asynchronous job ({@code Cli_AsCopyRamToRom}). */
+    public CompletableFuture<Integer> asCopyRamToRom(int timeoutMs) {
+        return asJob(AsyncOp.COPY_RAM_TO_ROM, () -> copyRamToRom(timeoutMs));
+    }
+
+    /** {@link #compress} as an asynchronous job ({@code Cli_AsCompress}). */
+    public CompletableFuture<Integer> asCompress(int timeoutMs) {
+        return asJob(AsyncOp.COMPRESS, () -> compress(timeoutMs));
+    }
+
 }
