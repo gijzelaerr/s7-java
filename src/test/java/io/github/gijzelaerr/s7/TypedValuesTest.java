@@ -93,4 +93,17 @@ class TypedValuesTest {
         row.set("a", 9);
         assertArrayEquals(Hex.decode("0009"), java.util.Arrays.copyOf(row.getBytearray(), 2));
     }
+
+    @Test
+    void processImagePartitionRecords() {
+        // LENTHDR 4, N_DR 2; the reserved byte (0xAA) and the trailing 0xFF are not read.
+        byte[] raw = {0, 4, 0, 2, 0, 3, 1, 0, 3, 0x0C, 61, (byte) 0xAA, (byte) 0xFF};
+        assertEquals(java.util.List.of(new Client.ProcessImagePartition(0, 3, 1),
+                new Client.ProcessImagePartition(3, 0x0C, 61)), Szl.processImagePartitions(raw));
+        assertTrue(Szl.processImagePartitions(new byte[] {0, 4, 0, 0}).isEmpty());
+        for (byte[] bad : new byte[][] {{}, {0, 4, 0}, {0, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}, {0, 4, 0, 2, 0, 0, 0, 0},
+                {0, 4, 0, 1, 0, 0, 0}}) {
+            assertThrows(S7ProtocolException.class, () -> Szl.processImagePartitions(bad));
+        }
+    }
 }
