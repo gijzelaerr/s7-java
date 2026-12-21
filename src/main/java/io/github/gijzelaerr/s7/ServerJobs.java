@@ -216,6 +216,83 @@ public final class ServerJobs {
     // ----- requests ---------------------------------------------------------------------------------------------
 
     private record Spec(int wordLen, int count, int db, int area, int start, int bit) {
+        Server.Access access(boolean write, int size, int result) {
+            return new Server.Access(write, area, db, start, bit, size, wordLen, result);
+        }
+    }
+
+    /** The calls the job handling makes for each read or write item. */
+    interface Hooks {
+        /** Whether {@link #rw} serves the items instead of the registered areas. */
+        default boolean servesItems() {
+            return false;
+        }
+
+        /** Serves an item instead of the areas (see {@link Server.RwAreaCallback}). */
+        default boolean rw(Server.Access access, byte[] data) {
+            return false;
+        }
+
+        /** Sees each answered item. */
+        default void after(Server.Access access) {
+        }
+    }
+
+    static final Hooks NO_HOOKS = new Hooks() {
+    };
+
+    private static Read readItem(List<MemArea> m, Hooks h, Spec s) {
+        long count = byteCount(s.wordLen, s.count);
+        Read r;
+        if (h.servesItems()) {
+            if (count > 65535) {
+                r = new Read(0x05, new byte[0]);
+            } else {
+                byte[] data = new byte[(int) count];
+                r = h.rw(s.access(false, (int) count, 0xFF), data) ? new Read(0xFF, data) : new Read(0x0A, new byte[0]);
+            }
+        } else {
+            r = readArea(m, s.area, s.db, s.start, count);
+        }
+        h.after(s.access(false, (int) Math.min(count, Integer.MAX_VALUE), r.rc));
+        return r;
+    }
+
+    private static int writeOne(List<MemArea> m, Hooks h, Spec s, byte[] w) {
+        boolean isBit = s.wordLen == 0x01;
+        int rc;
+        if (h.servesItems()) {
+            if (isBit && w.length == 0) {
+                rc = 0x07;
+            } else {
+                byte[] data = isBit ? bytes(w[0] & 1) : w.clone();
+                rc = h.rw(s.access(true, data.length, 0xFF), data) ? 0xFF : 0x0A;
+            }
+        } else {
+            rc = isBit ? writeBit(m, s.area, s.db, s.start, s.bit, w) : writeItem(m, s.area, s.db, s.start, w);
+        }
+        h.after(s.access(true, isBit ? 1 : w.length, rc));
+        return rc;
+    }
+
+    /** The areas (wire code, DB number) a read or write job's items address, for the area locks; empty for others. */
+    static List<int[]> itemAreas(byte[] pdu) {
+        List<int[]> out = new ArrayList<>();
+        Request r = parseRequest(pdu);
+        if (r == null || r.pduType == 0x07 || r.parameters.length < 14) {
+            return out;
+        }
+        int f = r.parameters[0] & 0xFF;
+        if (f != 0x04 && f != 0x05) {
+            return out;
+        }
+        for (byte[] c : specChunks(Math.max(1, r.parameters[1] & 0xFF), r.parameters, 2)) {
+            Spec s = parseSpec(c);
+            if (s != null) {
+                out.add(new int[] {s.area, s.db});
+            }
+        }
+        return out;
     }
 
     private static final Spec DEFAULT_SPEC = new Spec(0, 0, 0, 0x84, 0, 0);
@@ -293,8 +370,8 @@ public final class ServerJobs {
         return (b & 0xFF) >> bit & 1;
     }
 
-    private static byte[] readItemBytes(List<MemArea> m, Spec s, boolean last) {
-        Read r = readArea(m, s.area, s.db, s.start, byteCount(s.wordLen, s.count));
+    private static byte[] readItemBytes(List<MemArea> m, Hooks h, Spec s, boolean last) {
+        Read r = readItem(m, h, s);
         if (r.rc != 0xFF) {
             return bytes(r.rc, 0, 0, 0);
         }
@@ -309,7 +386,7 @@ public final class ServerJobs {
         return !last && r.data.length % 2 == 1 ? cat(out, bytes(0)) : out;
     }
 
-    private static byte[] handleRead(List<MemArea> m, Request r) {
+    private static byte[] handleRead(List<MemArea> m, Hooks h, Request r) {
         byte[] p = r.parameters;
         if (p.length >= 14 && (p[1] & 0xFF) > 1) {
             List<Spec> specs = new ArrayList<>();
@@ -321,7 +398,7 @@ public final class ServerJobs {
             }
             ByteArrayOutputStream data = new ByteArrayOutputStream();
             for (int i = 0; i < specs.size(); i++) {
-                byte[] item = readItemBytes(m, specs.get(i), i == specs.size() - 1);
+                byte[] item = readItemBytes(m, h, specs.get(i), i == specs.size() - 1);
                 if (item == null) {
                     return errorReply(r.sequence, 0x8000);
                 }
@@ -339,7 +416,7 @@ public final class ServerJobs {
         if (s == null) {
             return errorReply(r.sequence, 0x8001);
         }
-        Read rd = readArea(m, s.area, s.db, s.start, byteCount(s.wordLen, s.count));
+        Read rd = readItem(m, h, s);
         byte[] data = rd.data;
         boolean isBit = s.wordLen == 0x01;
         if (isBit && rd.rc == 0xFF) {
@@ -353,7 +430,7 @@ public final class ServerJobs {
         return ackData(r.sequence, bytes(0x04, 0x01), cat(bytes(rd.rc, ts), be16((int) n), data));
     }
 
-    private static int[] writeItemAt(List<MemArea> m, Spec s, byte[] dataSec, int offset, boolean last) {
+    private static int[] writeItemAt(List<MemArea> m, Hooks h, Spec s, byte[] dataSec, int offset, boolean last) {
         if ((long) offset + 4 > dataSec.length) {
             return new int[] {0x07, offset};
         }
@@ -370,11 +447,11 @@ public final class ServerJobs {
         if (w.length != n) {
             return new int[] {0x07, next};
         }
-        int rc = s.wordLen == 0x01 ? writeBit(m, s.area, s.db, s.start, s.bit, w) : writeItem(m, s.area, s.db, s.start, w);
+        int rc = writeOne(m, h, s, w);
         return new int[] {rc, next};
     }
 
-    private static byte[] handleWrite(List<MemArea> m, Request r) {
+    private static byte[] handleWrite(List<MemArea> m, Hooks h, Request r) {
         byte[] p = r.parameters;
         if (p.length >= 14 && (p[1] & 0xFF) > 1) {
             List<byte[]> chunks = specChunks(p[1] & 0xFF, p, 2);
@@ -382,7 +459,7 @@ public final class ServerJobs {
             int offset = 0;
             for (int i = 0; i < chunks.size(); i++) {
                 Spec s = parseSpec(chunks.get(i));
-                int[] res = writeItemAt(m, s != null ? s : DEFAULT_SPEC, r.data, offset, i == chunks.size() - 1);
+                int[] res = writeItemAt(m, h, s != null ? s : DEFAULT_SPEC, r.data, offset, i == chunks.size() - 1);
                 rcs[i] = (byte) res[0];
                 offset = res[1];
             }
@@ -399,7 +476,7 @@ public final class ServerJobs {
         if (w.length == 0) {
             return errorReply(r.sequence, 0x8001);
         }
-        int rc = s.wordLen == 0x01 ? writeBit(m, s.area, s.db, s.start, s.bit, w) : writeItem(m, s.area, s.db, s.start, w);
+        int rc = writeOne(m, h, s, w);
         return ackData(r.sequence, bytes(0x05, 0x01), bytes(rc));
     }
 
@@ -748,11 +825,17 @@ public final class ServerJobs {
         int cpu;
         final List<MemArea> mem;
         final Session session;
+        final Hooks hooks;
 
         State(int cpu, List<MemArea> mem, Session session) {
+            this(cpu, mem, session, NO_HOOKS);
+        }
+
+        State(int cpu, List<MemArea> mem, Session session, Hooks hooks) {
             this.cpu = cpu;
             this.mem = mem;
             this.session = session;
+            this.hooks = hooks;
         }
     }
 
@@ -959,8 +1042,8 @@ public final class ServerJobs {
         }
         return switch (r.parameters[0] & 0xFF) {
             case 0xF0 -> handleSetup(r);
-            case 0x04 -> handleRead(s.mem, r);
-            case 0x05 -> handleWrite(s.mem, r);
+            case 0x04 -> handleRead(s.mem, s.hooks, r);
+            case 0x05 -> handleWrite(s.mem, s.hooks, r);
             case 0x28 -> {
                 if (controlStarts(r.parameters)) {
                     s.cpu = CPU_RUN;

@@ -23,7 +23,9 @@ and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow pyt
 peer-to-peer BSEND/USEND (`Partner`, `PartnerFrames`), S7-200 PPI over a serial port you open (`Ppi`) and
 PROFINET DCP discovery over a raw-frame connection you supply (`Discovery`) are there too, and so is
 python-snap7's server emulator (`Server`, with the job handling in `ServerJobs`) for testing clients without a
-PLC.
+PLC. Native Snap7's extras are there as well: asynchronous calls (`asDbRead` and the other `as*` methods return a
+`CompletableFuture`), `getExecTime`, offline block parsing (`Client.pgBlockInfo`), and server events, masks, area
+locks, a read/write area callback and a client limit.
 
 ## Install
 
