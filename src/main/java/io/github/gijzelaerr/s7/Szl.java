@@ -1,6 +1,8 @@
 package io.github.gijzelaerr.s7;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * A System Status List (SZL) answer and the typed records decoded from it (python-snap7's {@code S7SZL} and
@@ -227,5 +229,29 @@ public record Szl(int lengthDr, int nDr, byte[] data) {
                     + (d.length - 4) / DIAGNOSTIC_RECORD_SIZE);
         }
         return Arrays.copyOfRange(d, 4, end);
+    }
+
+    /**
+     * The records of an SZL 0x0025, 0x0125 or 0x0225 payload: the LENTHDR/N_DR header (LENTHDR 4), then N_DR
+     * four-byte records (partition, usage, OB, reserved), as python-snap7's {@code parse_process_image_partitions_szl}
+     * reads them. The reserved byte and bytes after the records are not read.
+     */
+    public static List<Client.ProcessImagePartition> processImagePartitions(byte[] d) {
+        if (d.length < 4) {
+            throw new S7ProtocolException("SZL 0x0025 reply too short for its header: " + d.length + " bytes");
+        }
+        int recordLength = Protocol.u16(d, 0);
+        int count = Protocol.u16(d, 2);
+        if (recordLength != 4) {
+            throw new S7ProtocolException("SZL 0x0025 record length is " + recordLength + ", expected 4");
+        }
+        if (d.length < 4 + 4 * count) {
+            throw new S7ProtocolException("SZL 0x0025 announces " + count + " records but holds " + (d.length - 4) / 4);
+        }
+        List<Client.ProcessImagePartition> records = new ArrayList<>(count);
+        for (int offset = 4; offset < 4 + 4 * count; offset += 4) {
+            records.add(new Client.ProcessImagePartition(d[offset] & 0xFF, d[offset + 1] & 0xFF, d[offset + 2] & 0xFF));
+        }
+        return records;
     }
 }

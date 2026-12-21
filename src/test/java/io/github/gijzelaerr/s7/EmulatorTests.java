@@ -153,6 +153,9 @@ abstract class EmulatorTests {
         assertNotNull(client.getCpuInfo());
         assertNotNull(client.getCpInfo());
         assertNotNull(client.getOrderCode());
+        // Like an S7-1200/1500, the emulator refuses SZL 0x0025 (process image partitions); the connection stays usable.
+        assertThrows(S7ProtocolException.class, client::readProcessImagePartitions);
+        assertTrue(client.getConnected());
     }
 
     @Test
