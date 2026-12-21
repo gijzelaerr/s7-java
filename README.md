@@ -27,8 +27,7 @@ PLC.
 
 ## Install
 
-Not on Maven Central yet: [docs/releasing.md](docs/releasing.md) describes how a release gets there. Once it
-is, add
+From Maven Central (see [docs/releasing.md](docs/releasing.md) for how releases get there), add
 
 ```xml
 <dependency>
@@ -38,7 +37,7 @@ is, add
 </dependency>
 ```
 
-Until then, build and install it into your local Maven repository:
+Or build and install it into your local Maven repository:
 
 ```console
 mvn -B install
