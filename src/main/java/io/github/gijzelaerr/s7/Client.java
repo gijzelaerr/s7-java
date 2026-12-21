@@ -52,8 +52,13 @@ public class Client implements AutoCloseable {
         }
     }
 
-    /** One forced bit of the force table (SZL 0x0025). */
-    public record ForceEntry(int area, int byteOffset, int bit, boolean value) {}
+    /**
+     * One record of SZL 0x0025, "assignment of process image partitions to OBs" (Siemens, S7-300/S7-400 system status
+     * list): the partition number, its usage bits ({@code PPI_use}: bit 0 inputs and bit 1 outputs updated by the
+     * system for the OB, bit 2 inputs and bit 3 outputs by SYNC_PI/SYNC_PO in a clock-synchronous interrupt OB) and
+     * the OB number. SZL 0x0025 is not a force table: no S7 CPU reports forced bits through an SZL.
+     */
+    public record ProcessImagePartition(int partition, int usage, int ob) {}
 
     /** One diagnostic buffer entry; {@code timestamp} is null when its BCD time stamp does not decode. */
     public record DiagnosticEntry(int eventId, LocalDateTime timestamp, String info) {}
@@ -1619,25 +1624,21 @@ public class Client implements AutoCloseable {
         writeArea(area, 0, byteOffset, current);
     }
 
-    /** The CPU force table (SZL 0x0025); empty when the CPU refuses it. */
-    public List<ForceEntry> readForceTable() {
-        requireConnected();
-        Szl szl;
-        try {
-            szl = readSzl(0x0025, 0);
-        } catch (S7ProtocolException e) {
-            return new ArrayList<>();
-        }
-        return parseForceTable(szl.payload());
+    /**
+     * Which process image partitions are assigned to which OBs (SZL 0x0025), as python-snap7's
+     * {@code read_process_image_partitions} reads them. S7-300/S7-400 CPUs answer it; S7-1200/S7-1500 CPUs refuse it
+     * ({@link S7ProtocolException}).
+     */
+    public List<ProcessImagePartition> readProcessImagePartitions() {
+        return Szl.processImagePartitions(readSzl(0x0025, 0).payload());
     }
 
-    static List<ForceEntry> parseForceTable(byte[] raw) {
-        List<ForceEntry> entries = new ArrayList<>();
-        for (int offset = 0; offset + 8 <= raw.length; offset += 8) {
-            entries.add(new ForceEntry(Protocol.u16(raw, offset), Protocol.u16(raw, offset + 2), raw[offset + 4] & 0xFF,
-                    raw[offset + 5] != 0));
+    /** The process image partitions assigned to one OB (SZL 0x0225). */
+    public List<ProcessImagePartition> readProcessImagePartitions(int ob) {
+        if (ob < 0 || ob > 0xFFFF) {
+            throw new IllegalArgumentException("OB number " + ob + " is out of range");
         }
-        return entries;
+        return Szl.processImagePartitions(readSzl(0x0225, ob).payload());
     }
 
     // ----- passwords and raw exchange ---------------------------------------------------------------------------
