@@ -511,7 +511,12 @@ public final class ServerJobs {
                 return cat(be16(20), be16(1), be16(event), bytes(0xFF, cpu), new byte[16]);
             }
             case 0x0000 -> {
-                return bytes(0x00, 0x00, 0x00, 0x11, 0x00, 0x1C, 0x01, 0x31, 0x02, 0x32, 0x04, 0x24);
+                // LENTHDR 2, N_DR 7, the IDs
+                return cat(be16(2), be16(7), bytes(0x00, 0x00, 0x00, 0x11, 0x00, 0x1C, 0x00, 0xA0, 0x01, 0x31, 0x02, 0x32, 0x04, 0x24));
+            }
+            case 0x00A0 -> {
+                // the diagnostic buffer: one record, event 0x4302 at 2024-01-01 00:00:00.000 (a Monday)
+                return cat(be16(20), be16(1), be16(0x4302), new byte[10], bytes(0x24, 0x01, 0x01, 0, 0, 0, 0, 0x02));
             }
             default -> {
                 return null;
@@ -719,12 +724,15 @@ public final class ServerJobs {
         final int blockNum;
         byte[] data = new byte[0];
         final int maxSize;
+        /** The MC7 size the request declared. */
+        final int mc7;
         Phase phase = Phase.START_ACK;
         int sequence;
 
-        DownloadState(int blockNum, int maxSize, int sequence) {
+        DownloadState(int blockNum, int maxSize, int mc7, int sequence) {
             this.blockNum = blockNum;
             this.maxSize = maxSize;
+            this.mc7 = mc7;
             this.sequence = sequence;
         }
     }
@@ -764,14 +772,21 @@ public final class ServerJobs {
             return errorReply(sequence, 0xD209);
         }
         s.session.upload = new UploadState((int) num);
-        return ackData(sequence, cat(bytes(0x1D, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0), digits5(a.data.length + 36L)), new byte[0]);
+        return ackData(sequence, cat(bytes(0x1D, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0), digits5(36L + a.data.length + BLOCK_FOOTER_SIZE)), new byte[0]);
     }
 
+    /**
+     * The footer an uploaded block ends with: Snap7's {@code TS7BlockFooter} (src/core/s7_types.h in
+     * davenardella/snap7).
+     */
+    private static final int BLOCK_FOOTER_SIZE = 56;
+
+    /** The 36-byte header of a block with {@code size} bytes of MC7 code and the footer. */
     private static byte[] compactHeader(int blockNum, int size) {
         if (blockNum > 65535 || size > 65535) {
             return null;
         }
-        return cat(bytes(0, 0, 1, 0, 5, 0x0A), be16(blockNum), be32(size + 36), new byte[22], be16(size));
+        return cat(bytes(0, 0, 1, 0, 5, 0x0A), be16(blockNum), be32(36 + size + BLOCK_FOOTER_SIZE), new byte[22], be16(size));
     }
 
     private static byte[] upload(State s, int sequence, byte[] p) {
@@ -780,10 +795,11 @@ public final class ServerJobs {
             return errorReply(sequence, 0x8104);
         }
         MemArea a = lookup(s.mem, 0x84, u.blockNum);
-        byte[] block = a != null ? a.data : new byte[0];
+        byte[] code = a != null ? a.data : new byte[0];
+        byte[] block = cat(code, new byte[BLOCK_FOOTER_SIZE]);
         byte[] h = new byte[0];
         if (u.offset == 0) {
-            h = compactHeader(u.blockNum, block.length);
+            h = compactHeader(u.blockNum, code.length);
             if (h == null) {
                 return errorReply(sequence, 0x8000);
             }
@@ -804,7 +820,7 @@ public final class ServerJobs {
         if (a == null) {
             return errorReply(sequence, 0x8000);
         }
-        if (u.offset < a.data.length) {
+        if (u.offset < a.data.length + BLOCK_FOOTER_SIZE) {
             return errorReply(sequence, 0x8104);
         }
         s.session.upload = null;
@@ -832,11 +848,26 @@ public final class ServerJobs {
             return errorReply(sequence, 0x8104);
         }
         MemArea a = lookup(s.mem, 0x84, (int) num);
-        if (a == null || declared > a.data.length || mc7 > declared) {
+        // Bytes that fit the DB are stored as they are; a larger download must be a block whose MC7 code fits.
+        if (a == null || mc7 > declared
+                || !(declared <= a.data.length || (mc7 <= a.data.length && declared >= mc7 + 36))) {
             return errorReply(sequence, 0x8104);
         }
-        s.session.download = new DownloadState((int) num, (int) declared, sequence);
+        s.session.download = new DownloadState((int) num, (int) declared, (int) mc7, sequence);
         return ackData(sequence, bytes(0x1A), new byte[0]);
+    }
+
+    /**
+     * Whether downloaded bytes are a DB block: a compact header (format 1, language DB) declaring {@code mc7} bytes of
+     * MC7 code, which the bytes hold after the header.
+     */
+    private static boolean isBlock(byte[] data, int mc7) {
+        return data.length >= 36L + mc7 && data[2] == 1 && data[4] == 5 && val16(data, 34) == mc7;
+    }
+
+    /** What a download stores at the start of its DB: a block's MC7 code, other bytes as they are. */
+    private static byte[] downloadedBytes(DownloadState d) {
+        return isBlock(d.data, d.mc7) ? slice(d.data, 36, 36 + d.mc7) : d.data;
     }
 
     private static byte[] serviceRequest(DownloadState d, int function) {
@@ -871,12 +902,13 @@ public final class ServerJobs {
         byte[] params = ack[0];
         byte[] data = ack[1];
         if (d.phase == Phase.FINISH) {
-            if (!Arrays.equals(params, bytes(0x1C)) || data.length != 0 || lookup(s.mem, 0x84, d.blockNum) == null
-                    || d.data.length != d.maxSize) {
+            MemArea a = lookup(s.mem, 0x84, d.blockNum);
+            byte[] written = downloadedBytes(d);
+            if (!Arrays.equals(params, bytes(0x1C)) || data.length != 0 || a == null || d.data.length != d.maxSize
+                    || written.length > a.data.length) {
                 s.session.download = null;
                 return errorReply(sequence, 0x8104);
             }
-            byte[] written = d.data;
             update(s.mem, 0x84, d.blockNum, b -> replaceAt(b, 0, written));
             s.session.download = null;
             return null;
