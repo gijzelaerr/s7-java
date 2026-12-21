@@ -142,7 +142,11 @@ abstract class EmulatorTests {
 
     @Test
     void readsSzlAndCpuInformation() {
-        assertTrue(client.readSzlList().length > 0);
+        byte[] ids = client.readSzlList();
+        assertEquals(14, ids.length);
+        assertEquals(0x00A0, Protocol.u16(ids, 6));
+        assertEquals(1, client.readDiagnosticBuffer().size());
+        assertEquals(0x4302, client.readDiagnosticBuffer().get(0).eventId());
         Szl state = client.readSzl(0x0424, 0);
         assertTrue(state.nDr() >= 1);
         assertNotNull(client.getCpuState());
@@ -167,8 +171,17 @@ abstract class EmulatorTests {
 
     @Test
     void uploadsAndDownloadsABlock() {
-        assertTrue(client.fullUpload(Block.DB, 1).length >= 36);
-        assertTrue(client.upload(1).length > 0);
+        // Snap7's block layout: 36-byte header, the MC7 code (DB1, 2048 bytes), a 56-byte footer.
+        byte[] full = client.fullUpload(Block.DB, 1);
+        assertEquals(36 + 2048 + 56, full.length);
+        byte[] code = client.upload(1);
+        assertEquals(2048, code.length);
+        assertArrayEquals(java.util.Arrays.copyOfRange(full, 36, 36 + 2048), code);
+        // The uploaded block downloads back into a DB of its MC7 size: only the MC7 code is stored.
+        byte[] before = client.dbRead(2, 2048, 8);
+        assertEquals(0, client.download(full, 2));
+        assertArrayEquals(java.util.Arrays.copyOf(code, 16), client.dbRead(2, 0, 16));
+        assertArrayEquals(before, client.dbRead(2, 2048, 8));
         byte[] block = new byte[100];
         for (int i = 0; i < block.length; i++) {
             block[i] = (byte) (200 - i);

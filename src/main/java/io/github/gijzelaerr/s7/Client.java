@@ -1330,12 +1330,28 @@ public class Client implements AutoCloseable {
                 data[34] & 0xFF, date, date, new byte[0], new byte[0], new byte[0], 0);
     }
 
-    /** Uploads DB {@code blockNum} without its block header. */
+    /**
+     * Uploads DB {@code blockNum}'s MC7 code: as many bytes after the 36-byte block header as the header declares (a
+     * footer follows them), as python-snap7's {@code upload} returns it.
+     */
     public byte[] upload(int blockNum) {
         return instrumented("upload", () -> {
             requireConnected();
-            return doUpload(0x41, blockNum, false);
+            return mc7Code(doUpload(0x41, blockNum, true));
         });
+    }
+
+    /** The MC7 code of an uploaded block: the bytes after its 36-byte header, as many as the header declares. */
+    static byte[] mc7Code(byte[] block) {
+        if (block.length < 36) {
+            throw new S7ProtocolException("Uploaded block is shorter than its 36-byte header: " + block.length + " bytes");
+        }
+        int size = Protocol.u16(block, 34);
+        if (36 + size > block.length) {
+            throw new S7ProtocolException(
+                    "Uploaded block declares " + size + " bytes of MC7 code but holds " + (block.length - 36));
+        }
+        return Arrays.copyOfRange(block, 36, 36 + size);
     }
 
     /** Uploads a whole block, header included. */
@@ -1502,9 +1518,28 @@ public class Client implements AutoCloseable {
         return new Szl(data.length, 1, Arrays.copyOf(data, Math.min(data.length, Szl.MAX_DATA)));
     }
 
-    /** The SZL IDs the CPU offers (SZL 0x0000), as raw bytes. */
+    /**
+     * The SZL IDs the CPU offers (SZL 0x0000), two big-endian bytes each, without the SZL header, as python-snap7's
+     * {@code read_szl_list} returns them.
+     */
     public byte[] readSzlList() {
-        return readSzl(0x0000, 0).payload();
+        return szlListIds(readSzl(0x0000, 0).payload());
+    }
+
+    /** The IDs of an SZL 0x0000 reply: after the header (record length 2, record count), as many as it announces. */
+    static byte[] szlListIds(byte[] data) {
+        if (data.length < 4) {
+            throw new S7ProtocolException("SZL 0x0000 reply too short for its header: " + data.length + " bytes");
+        }
+        int recordLength = Protocol.u16(data, 0);
+        int count = Protocol.u16(data, 2);
+        if (recordLength != 2) {
+            throw new S7ProtocolException("SZL 0x0000 record length is " + recordLength + ", expected 2");
+        }
+        if (data.length < 4 + 2 * count) {
+            throw new S7ProtocolException("SZL 0x0000 announces " + count + " IDs but holds " + (data.length - 4) / 2);
+        }
+        return Arrays.copyOfRange(data, 4, 4 + 2 * count);
     }
 
     public Szl.CpuInfo getCpuInfo() {
