@@ -1,0 +1,55 @@
+name: Release
+
+# Publishes to Maven Central when a GitHub release is published. The release's tag must be
+# v<version>, with <version> the one in pom.xml. See docs/releasing.md for the secrets.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: maven-central
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Check that the tag matches the project version
+        run: |
+          version=$(mvn -B -q org.apache.maven.plugins:maven-help-plugin:3.6.0:evaluate -Dexpression=project.version -DforceStdout)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match project version ${version}" >&2
+            exit 1
+          fi
+      - name: Install python-snap7 at SNAP7_PIN
+        run: python -m pip install "python-snap7 @ git+https://github.com/gijzelaerr/python-snap7@$(cat SNAP7_PIN)"
+      - name: The client and s7-cli against the python-snap7 emulator
+        run: |
+          mvn -B -q compile
+          python integration/run.py
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Test, sign and publish
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # The signing key may have no passphrase: then GPG_PASSPHRASE is not set.
+          if [ -n "$GPG_PASSPHRASE" ]; then export MAVEN_GPG_PASSPHRASE="$GPG_PASSPHRASE"; fi
+          mvn -B -Prelease deploy \
+            -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)"
