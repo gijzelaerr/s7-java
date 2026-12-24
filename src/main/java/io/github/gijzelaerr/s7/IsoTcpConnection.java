@@ -109,8 +109,20 @@ public final class IsoTcpConnection implements AutoCloseable {
         return connected;
     }
 
-    void markDisconnected() {
+    /**
+     * Gives up on the connection and closes its socket: a reply that came later would answer another request, and
+     * an open socket would keep one of the few connections a PLC accepts.
+     */
+    void fail() {
         connected = false;
+        Socket open = socket;
+        if (open != null) {
+            try {
+                open.close();
+            } catch (IOException e) {
+                // ignored
+            }
+        }
     }
 
     public int timeoutMs() {
@@ -248,7 +260,8 @@ public final class IsoTcpConnection implements AutoCloseable {
     private void isoConnect() throws IOException {
         out.write(buildTpkt(buildCotpCr()));
         out.flush();
-        byte[] head = recvExact(4);
+        long deadline = deadline();
+        byte[] head = recvExact(4, deadline);
         if (head[0] != 3) {
             throw new S7ConnectionException("Invalid TPKT version in response: " + (head[0] & 0xFF));
         }
@@ -256,7 +269,7 @@ public final class IsoTcpConnection implements AutoCloseable {
         if (length < 4) {
             throw new S7ConnectionException("Invalid TPKT length");
         }
-        parseCotpCc(recvExact(length - 4));
+        parseCotpCc(recvExact(length - 4, deadline));
     }
 
     /** Closes the connection: half-close, a short wait for the peer to close, then close the socket. */
@@ -326,53 +339,54 @@ public final class IsoTcpConnection implements AutoCloseable {
                 LOG.fine("Sent " + frame.length + " bytes: " + Hex.encode(frame));
             }
         } catch (IOException e) {
-            connected = false;
+            fail();
             throw new S7ConnectionException("Send failed: " + e.getMessage(), e);
         }
     }
 
     /**
      * Receives one S7 PDU, reassembling it when the peer split it over several COTP data TPDUs. A timeout before any
-     * byte arrived raises {@link S7TimeoutException}.
+     * byte arrived raises {@link S7TimeoutException}. The timeout bounds the whole PDU, however slowly it arrives.
      */
     public byte[] receiveData() {
-        byte[] tpdu = receiveTpdu();
+        long deadline = deadline();
+        byte[] tpdu = receiveTpdu(deadline);
         byte[] pdu = parseCotpData(tpdu);
         while ((tpdu[2] & 0x80) == 0) {
             try {
-                tpdu = receiveTpdu();
+                tpdu = receiveTpdu(deadline);
             } catch (S7TimeoutException e) {
-                connected = false;
+                fail();
                 throw new S7ConnectionException("Timeout in the middle of a PDU", e);
             }
             pdu = Protocol.concat(pdu, parseCotpData(tpdu));
             if (pdu.length > MAX_REASSEMBLED) {
-                connected = false;
+                fail();
                 throw new S7ConnectionException("A PDU of more than " + MAX_REASSEMBLED + " bytes");
             }
         }
         return pdu;
     }
 
-    private byte[] receiveTpdu() {
+    private byte[] receiveTpdu(long deadline) {
         if (!connected) {
             throw new S7ConnectionException("Not connected");
         }
-        byte[] head = recvExact(4);
+        byte[] head = recvExact(4, deadline);
         if (head[0] != 3) {
-            connected = false;
+            fail();
             throw new S7ConnectionException("Invalid TPKT version: " + (head[0] & 0xFF));
         }
         int length = (head[2] & 0xFF) << 8 | head[3] & 0xFF;
         if (length < 7) {
-            connected = false;
+            fail();
             throw new S7ConnectionException("Invalid TPKT length");
         }
         byte[] payload;
         try {
-            payload = recvExact(length - 4);
+            payload = recvExact(length - 4, deadline);
         } catch (S7TimeoutException e) {
-            connected = false;
+            fail();
             throw new S7ConnectionException("Timeout receiving payload data", e);
         }
         return payload;
@@ -410,7 +424,12 @@ public final class IsoTcpConnection implements AutoCloseable {
         return !socket.isClosed() && !socket.isInputShutdown() && socket.isConnected();
     }
 
-    byte[] recvExact(int size) {
+    private long deadline() {
+        return System.nanoTime() + timeoutMs * 1_000_000L;
+    }
+
+    /** Reads {@code size} bytes before {@code deadline}, however slowly the peer sends them. */
+    private byte[] recvExact(int size, long deadline) {
         if (socket == null) {
             throw new S7ConnectionException("Socket not initialized");
         }
@@ -419,19 +438,24 @@ public final class IsoTcpConnection implements AutoCloseable {
         while (got < size) {
             int n;
             try {
+                long left = (deadline - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    throw new SocketTimeoutException("Read timed out");
+                }
+                socket.setSoTimeout((int) left);
                 n = in.read(data, got, size - got);
             } catch (SocketTimeoutException e) {
                 if (got > 0) {
-                    connected = false;
+                    fail();
                     throw new S7ConnectionException("Receive error: " + e.getMessage(), e);
                 }
                 throw new S7TimeoutException("Receive timeout", e);
             } catch (IOException e) {
-                connected = false;
+                fail();
                 throw new S7ConnectionException("Receive error: " + e.getMessage(), e);
             }
             if (n < 0) {
-                connected = false;
+                fail();
                 throw new S7ConnectionException("Connection closed by peer");
             }
             got += n;

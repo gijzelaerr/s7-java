@@ -181,4 +181,31 @@ class RobustnessTest {
             assertArrayEquals(new byte[4], server.getArea(Area.DB, 1));
         }
     }
+
+    /** Empty data TPDUs that never end the reply, each within the timeout: the timeout bounds the whole reply. */
+    @Test
+    void aReplyThatTricklesInTimesOutAndClosesTheSocket() throws Exception {
+        try (ServerSocket server = listen(); Client client = new Client()) {
+            CompletableFuture<Void> plc = plc(server, ss -> {
+                try (Socket s = ss.accept()) {
+                    handshake(s);
+                    readFrame(s);
+                    try {
+                        while (true) {
+                            sendTpdu(s, false, new byte[0]);
+                            Thread.sleep(100);
+                        }
+                    } catch (IOException e) {
+                        return; // the client closed its socket
+                    }
+                }
+            });
+            client.setParam(Parameter.RECV_TIMEOUT, 500);
+            client.connect("127.0.0.1", 0, 1, server.getLocalPort());
+            assertTimeoutPreemptively(Duration.ofSeconds(3),
+                    () -> assertThrows(S7ConnectionException.class, () -> client.dbRead(1, 0, 4)));
+            assertFalse(client.getConnected());
+            plc.get(5, TimeUnit.SECONDS);
+        }
+    }
 }
