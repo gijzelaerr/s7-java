@@ -154,7 +154,14 @@ public final class Partner implements AutoCloseable {
             PartnerFrames.BsendUnit u = new PartnerFrames.BsendUnit(nextRef(), first ? 0 : seq, duRef,
                     i == chunks.size() - 1, rid, first ? data.length : -1, chunks.get(i));
             send(PartnerFrames.encodeBsend(u));
-            PartnerFrames.Ack ack = PartnerFrames.decodeAck(receive());
+            byte[] reply;
+            try {
+                reply = receive();
+            } catch (S7TimeoutException e) {
+                close(); // a late acknowledgement would answer a later block
+                throw e;
+            }
+            PartnerFrames.Ack ack = PartnerFrames.decodeAck(reply);
             if (ack.pduRef() != u.pduRef()) {
                 throw new S7ProtocolException("Send failed: received wrong pdu-referenze-number");
             }

@@ -79,6 +79,8 @@ public class Client implements AutoCloseable {
     protected int remoteTsap = 0x0102;
     protected byte[] remoteTsapBytes;
     protected int connectionType = 1;
+    /** The route of a routed connection, which a reconnect needs too; null for a direct one. */
+    private Route route;
     private volatile int execTime;
     private final Object asLock = new Object();
     private java.util.function.BiConsumer<AsyncOp, Throwable> asCallback;
@@ -107,6 +109,8 @@ public class Client implements AutoCloseable {
     private volatile boolean alive;
 
     protected final ReentrantLock lock = new ReentrantLock();
+
+    private record Route(int[] subnet, int rack, int slot, byte[] address, int timeoutMs) {}
 
     private record OptimizationPlan(List<Integer> key, List<Optimizer.ReadPacket> packets) {}
 
@@ -272,6 +276,7 @@ public class Client implements AutoCloseable {
 
     /** Connects to the CPU at {@code rack} and {@code slot}. */
     public Client connect(String address, int rack, int slot, int tcpPort) {
+        checkRackSlot(rack, slot);
         this.remoteTsap = connectionType << 8 | rack << 5 | slot;
         this.remoteTsapBytes = null;
         return doConnect(address, rack, slot, tcpPort);
@@ -282,6 +287,24 @@ public class Client implements AutoCloseable {
         return doConnect(host, 0, 0, params.get(Parameter.REMOTE_PORT));
     }
 
+    private static void checkRackSlot(int rack, int slot) {
+        if (rack < 0 || rack > 7 || slot < 0 || slot > 31) {
+            throw new IllegalArgumentException("Rack must be 0-7 and slot 0-31, got " + rack + " and " + slot);
+        }
+    }
+
+    private IsoTcpConnection openConnection() {
+        IsoTcpConnection conn = newConnection(host, port);
+        if (route != null) {
+            conn.setRouting(route.subnet(), route.rack(), route.slot(), route.address(), connectionType);
+            conn.connect(route.timeoutMs());
+        } else {
+            conn.connect(5000);
+            conn.setReceiveTimeout(receiveTimeout());
+        }
+        return conn;
+    }
+
     protected IsoTcpConnection newConnection(String address, int tcpPort) {
         return remoteTsapBytes != null
                 ? new IsoTcpConnection(address, tcpPort, localTsap, remoteTsapBytes)
@@ -289,6 +312,8 @@ public class Client implements AutoCloseable {
     }
 
     protected Client doConnect(String address, int rack, int slot, int tcpPort) {
+        disconnect();
+        this.route = null;
         this.host = address;
         this.port = tcpPort;
         this.rack = rack;
@@ -296,9 +321,7 @@ public class Client implements AutoCloseable {
         params.put(Parameter.REMOTE_PORT, tcpPort);
         try {
             long start = System.nanoTime();
-            connection = newConnection(address, tcpPort);
-            connection.connect(5000);
-            connection.setReceiveTimeout(receiveTimeout());
+            connection = openConnection();
             protocol = new Protocol();
             setupCommunication();
             connected = true;
@@ -327,6 +350,10 @@ public class Client implements AutoCloseable {
      */
     public Client connectRouted(String address, int routerRack, int routerSlot, int[] subnet, int destRack,
             int destSlot, byte[] destAddress, int tcpPort, int timeoutMs) {
+        checkRackSlot(routerRack, routerSlot);
+        checkRackSlot(destRack, destSlot);
+        disconnect();
+        this.route = new Route(subnet.clone(), destRack, destSlot, destAddress.clone(), timeoutMs);
         this.host = address;
         this.port = tcpPort;
         this.rack = routerRack;
@@ -336,12 +363,12 @@ public class Client implements AutoCloseable {
         this.remoteTsapBytes = null;
         try {
             long start = System.nanoTime();
-            connection = new IsoTcpConnection(address, tcpPort, localTsap, remoteTsap);
-            connection.setRouting(subnet, destRack, destSlot, destAddress, connectionType);
-            connection.connect(timeoutMs);
+            connection = openConnection();
             protocol = new Protocol();
             setupCommunication();
             connected = true;
+            alive = true;
+            startHeartbeat();
             execTime = (int) ((System.nanoTime() - start) / 1_000_000);
         } catch (RuntimeException e) {
             disconnect();
@@ -427,9 +454,9 @@ public class Client implements AutoCloseable {
 
     /** Sends a request and returns its parsed reply, skipping up to {@code maxStaleRetries} stale replies. */
     protected Response sendReceive(byte[] request, int maxStaleRetries, boolean[] sent) {
-        IsoTcpConnection conn = getConnection();
         lock.lock();
         try {
+            IsoTcpConnection conn = getConnection();
             sendData(conn, request);
             if (sent != null) {
                 sent[0] = true;
@@ -438,7 +465,7 @@ public class Client implements AutoCloseable {
                 byte[] data = receive(conn);
                 Response response = protocol.parseResponse(data);
                 try {
-                    protocol.validatePduReference(response.sequence);
+                    Protocol.validatePduReference(Protocol.u16(request, 4), response.sequence);
                     return response;
                 } catch (S7StalePacketException e) {
                     if (attempt < maxStaleRetries) {
@@ -502,9 +529,7 @@ public class Client implements AutoCloseable {
                 }
                 connected = false;
                 try {
-                    connection = newConnection(host, port);
-                    connection.connect(5000);
-                    connection.setReceiveTimeout(receiveTimeout());
+                    connection = openConnection();
                     protocol = new Protocol();
                     setupCommunication();
                     connected = true;
@@ -1204,9 +1229,9 @@ public class Client implements AutoCloseable {
 
     /** Sends the requests back to back and collects their replies by PDU reference. */
     private List<Response> sendReceiveParallel(List<byte[]> requests) {
-        IsoTcpConnection conn = getConnection();
         lock.lock();
         try {
+            IsoTcpConnection conn = getConnection();
             Map<Integer, Integer> pending = new HashMap<>();
             for (int i = 0; i < requests.size(); i++) {
                 pending.put(Protocol.u16(requests.get(i), 4), i);
@@ -1216,20 +1241,30 @@ public class Client implements AutoCloseable {
             }
             Response[] results = new Response[requests.size()];
             int remaining = requests.size();
+            S7ProtocolException refused = null;
             long deadline = System.nanoTime() + conn.timeoutMs() * 1_000_000L;
             while (remaining > 0) {
                 long wait = (deadline - System.nanoTime()) / 1_000_000L;
                 if (wait <= 0 || !conn.dataAvailable((int) wait)) {
+                    conn.markDisconnected(); // a late reply would answer a later request
                     throw new S7TimeoutException("Timeout waiting for " + remaining + " parallel response(s)");
                 }
-                Response response = protocol.parseResponse(receive(conn));
-                Integer index = pending.remove(response.sequence);
-                if (index != null) {
-                    results[index] = response;
-                    remaining--;
-                } else {
-                    LOG.warning("Discarding unexpected response with sequence " + response.sequence);
+                byte[] pdu = receive(conn);
+                Integer index = pdu.length < 6 ? null : pending.remove(Protocol.u16(pdu, 4));
+                if (index == null) {
+                    LOG.warning("Discarding an unexpected response");
+                    continue;
                 }
+                remaining--;
+                try {
+                    results[index] = protocol.parseResponse(pdu);
+                } catch (S7ProtocolException e) {
+                    // receive the other replies first, or they would answer later requests
+                    refused = refused == null ? e : refused;
+                }
+            }
+            if (refused != null) {
+                throw refused;
             }
             return Arrays.asList(results);
         } finally {
@@ -1309,15 +1344,15 @@ public class Client implements AutoCloseable {
         for (int i = 0; i < 100 && lastDataUnit != 0; i++) {
             Response response = sendReceive(protocol.buildUserDataFollowupRequest(g, s, sequenceNumber));
             protocol.checkUserDataResponse(response, group, subfunction, false);
-            int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
-            if (code != 0xFF) {
-                break;
-            }
+            checkDataReturnCode(response, "Read of a further fragment");
             accumulated.writeBytes(response.payload());
             Protocol.checkDataUnitReference(response.parameters, dataUnitReference);
             Response.Parameters q = response.parameters;
             lastDataUnit = q != null && q.userData ? q.lastDataUnit : 0;
             sequenceNumber = q != null && q.userData ? q.sequenceNumber : 0;
+        }
+        if (lastDataUnit != 0) {
+            throw new S7ProtocolException("The reply has more than 100 fragments");
         }
         return accumulated.toByteArray();
     }
@@ -1424,13 +1459,13 @@ public class Client implements AutoCloseable {
     public int download(byte[] data, int blockNum) {
         return instrumented("download", () -> {
             requireConnected();
-            IsoTcpConnection conn = getConnection();
             int number = blockNum;
             if (number == -1) {
                 number = data.length >= 8 ? Protocol.u16(data, 6) : 1;
             }
             lock.lock();
             try {
+                IsoTcpConnection conn = getConnection();
                 Response response = sendReceive(protocol.buildDownloadRequest(0x41, number, data));
                 if (response.rawParameters == null || response.rawParameters.length != 1
                         || response.rawParameters[0] != Protocol.REQUEST_DOWNLOAD) {
@@ -1692,9 +1727,14 @@ public class Client implements AutoCloseable {
 
     /** Sends a raw S7 PDU and returns the raw reply PDU. */
     public byte[] isoExchangeBuffer(byte[] data) {
-        IsoTcpConnection conn = getConnection();
-        sendData(conn, data);
-        return receive(conn);
+        lock.lock();
+        try {
+            IsoTcpConnection conn = getConnection();
+            sendData(conn, data);
+            return receive(conn);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Human-readable text of a client error code. */

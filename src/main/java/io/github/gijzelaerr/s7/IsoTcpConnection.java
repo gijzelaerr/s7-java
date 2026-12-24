@@ -44,6 +44,8 @@ public final class IsoTcpConnection implements AutoCloseable {
     /** How long a disconnect waits for the peer to close, in milliseconds (at most the timeout). */
     public static final int DISCONNECT_CLOSE_TIMEOUT_MS = 1000;
 
+    private static final int MAX_REASSEMBLED = 1 << 20;
+
     private final String host;
     private final int port;
     private final int localTsap;
@@ -329,8 +331,30 @@ public final class IsoTcpConnection implements AutoCloseable {
         }
     }
 
-    /** Receives one S7 PDU. A timeout before any byte arrived raises {@link S7TimeoutException}. */
+    /**
+     * Receives one S7 PDU, reassembling it when the peer split it over several COTP data TPDUs. A timeout before any
+     * byte arrived raises {@link S7TimeoutException}.
+     */
     public byte[] receiveData() {
+        byte[] tpdu = receiveTpdu();
+        byte[] pdu = parseCotpData(tpdu);
+        while ((tpdu[2] & 0x80) == 0) {
+            try {
+                tpdu = receiveTpdu();
+            } catch (S7TimeoutException e) {
+                connected = false;
+                throw new S7ConnectionException("Timeout in the middle of a PDU", e);
+            }
+            pdu = Protocol.concat(pdu, parseCotpData(tpdu));
+            if (pdu.length > MAX_REASSEMBLED) {
+                connected = false;
+                throw new S7ConnectionException("A PDU of more than " + MAX_REASSEMBLED + " bytes");
+            }
+        }
+        return pdu;
+    }
+
+    private byte[] receiveTpdu() {
         if (!connected) {
             throw new S7ConnectionException("Not connected");
         }
@@ -351,7 +375,7 @@ public final class IsoTcpConnection implements AutoCloseable {
             connected = false;
             throw new S7ConnectionException("Timeout receiving payload data", e);
         }
-        return parseCotpData(payload);
+        return payload;
     }
 
     /** Whether data can be read without blocking, waiting at most {@code timeoutMs}. */
@@ -497,7 +521,10 @@ public final class IsoTcpConnection implements AutoCloseable {
         return Protocol.concat(new byte[] {2, (byte) COTP_DT, (byte) 0x80}, data);
     }
 
-    /** The S7 PDU of a COTP data TPDU. */
+    /**
+     * The user data of a COTP data TPDU: a whole S7 PDU only when the TPDU is marked last (bit 0x80 of its third
+     * byte).
+     */
     public static byte[] parseCotpData(byte[] tpdu) {
         if (tpdu.length < 3) {
             throw new S7ConnectionException("Invalid COTP DT: too short");

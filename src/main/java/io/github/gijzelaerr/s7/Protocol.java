@@ -82,23 +82,31 @@ public final class Protocol {
     }
 
     /** The reference of the request sent last. */
-    public int sequence() {
+    public synchronized int sequence() {
         return sequence;
     }
 
-    private int nextSequence() {
+    private synchronized int nextSequence() {
         sequence = (sequence + 1) & 0xFFFF;
         return sequence;
     }
 
     /** Raises when a reply's reference is older (stale) or newer (lost packet) than the request's. */
     public void validatePduReference(int responseSequence) {
-        if (responseSequence < sequence) {
-            throw new S7StalePacketException(
-                    "Stale packet: expected sequence " + sequence + ", got " + responseSequence);
-        } else if (responseSequence > sequence) {
-            throw new S7PacketLostException("Packet lost: expected sequence " + sequence + ", got " + responseSequence);
+        validatePduReference(sequence(), responseSequence);
+    }
+
+    /** {@link #validatePduReference(int)} for the request with reference {@code expected}. */
+    static void validatePduReference(int expected, int responseSequence) {
+        if (responseSequence == expected) {
+            return;
         }
+        // references wrap from 65535 to 0, so older means at most half the range behind
+        if ((expected - responseSequence & 0xFFFF) < 0x8000) {
+            throw new S7StalePacketException(
+                    "Stale packet: expected sequence " + expected + ", got " + responseSequence);
+        }
+        throw new S7PacketLostException("Packet lost: expected sequence " + expected + ", got " + responseSequence);
     }
 
     static byte[] ascii(String text) {
