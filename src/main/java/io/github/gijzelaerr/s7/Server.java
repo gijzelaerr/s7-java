@@ -46,6 +46,8 @@ public final class Server implements AutoCloseable {
     private Thread acceptThread;
     private Supplier<LocalDateTime> clock = LocalDateTime::now;
     private int idleTimeoutMs;
+    /** Whether {@link #stop} was called since the last start; guarded by this. */
+    private boolean stopping;
 
     // ----- native Snap7's events, masks, area locks, read/write callback and client limit ----------------------------
 
@@ -395,6 +397,7 @@ public final class Server implements AutoCloseable {
             throw new IllegalStateException("the server is already running");
         }
         try {
+            stopping = false;
             ServerSocket ss = new ServerSocket();
             ss.setReuseAddress(true);
             ss.bind(new InetSocketAddress(host == null ? null : InetAddress.getByName(host), port));
@@ -422,6 +425,8 @@ public final class Server implements AutoCloseable {
             t = acceptThread;
             listener = null;
             acceptThread = null;
+            stopping = true;
+            notifyAll(); // a client waiting for a locked area gives up
         }
         if (ss != null) {
             try {
@@ -463,7 +468,15 @@ public final class Server implements AutoCloseable {
             try {
                 s = ss.accept();
             } catch (IOException e) {
-                return;
+                if (!ss.isClosed()) { // out of file descriptors, or a client that has gone already: keep serving
+                    LOG.log(Level.WARNING, "S7 server accept failed", e);
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
+                continue;
             }
             long sender = senderOf(s);
             if (clients.size() >= maxClients) {
@@ -580,6 +593,9 @@ public final class Server implements AutoCloseable {
         }
         synchronized (this) {
             while (areas.stream().anyMatch(a -> locked.contains(areaKey(a[0], a[1])))) {
+                if (stopping) {
+                    return List.of();
+                }
                 try {
                     wait();
                 } catch (InterruptedException e) {

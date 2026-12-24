@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- After `connectRouted`, an automatic reconnect goes to the routed CPU again. Before, it connected to the gateway
+  itself, so later reads and writes reached the wrong CPU.
+- With a heartbeat, a request that overlapped a heartbeat probe could take its own reply for a stale one, time out and
+  drop the connection.
+- The client reassembles a PDU that the PLC splits over several COTP data TPDUs; before, it refused the first part.
+- A timeout or an error reply during an optimized parallel read no longer leaves replies behind for later requests.
+- A block list or SZL whose further fragments fail, or that has more than 100 of them, is an error; before, it was
+  returned cut short.
+- `connect` refuses a rack above 7 or a slot above 31, and closes a connection that is still open.
+- `Partner.bSend` closes the connection when an acknowledgement does not arrive in time.
+- Server: `stop` no longer waits for a client held up by `lockArea`, and a failed accept no longer ends the server.
 - Breaking: `Client.readForceTable` and `Client.ForceEntry` are gone. SZL 0x0025 is not a force table: Siemens
   defines it as the assignment of process image partitions to OBs, with 4-byte records, and no S7 CPU reports
   forced bits through an SZL. `Client.readProcessImagePartitions()` (SZL 0x0025), `readProcessImagePartitions(ob)`
