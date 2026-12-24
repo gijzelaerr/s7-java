@@ -447,7 +447,7 @@ public class Client implements AutoCloseable {
         try {
             return conn.receiveData();
         } catch (S7TimeoutException e) {
-            conn.markDisconnected();
+            conn.fail();
             throw e;
         }
     }
@@ -1246,7 +1246,7 @@ public class Client implements AutoCloseable {
             while (remaining > 0) {
                 long wait = (deadline - System.nanoTime()) / 1_000_000L;
                 if (wait <= 0 || !conn.dataAvailable((int) wait)) {
-                    conn.markDisconnected(); // a late reply would answer a later request
+                    conn.fail(); // a late reply would answer a later request
                     throw new S7TimeoutException("Timeout waiting for " + remaining + " parallel response(s)");
                 }
                 byte[] pdu = receive(conn);

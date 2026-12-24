@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The client's timeout bounds a whole reply. Before, every byte or fragment that arrived restarted it, so a PLC that
+  trickled its reply could hold a call for minutes.
+- A connection that fails closes its socket at once; before, it stayed open until the garbage collector ran.
 - After `connectRouted`, an automatic reconnect goes to the routed CPU again. Before, it connected to the gateway
   itself, so later reads and writes reached the wrong CPU.
 - With a heartbeat, a request that overlapped a heartbeat probe could take its own reply for a stale one, time out and
