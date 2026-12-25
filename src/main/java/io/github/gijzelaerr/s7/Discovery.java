@@ -6,6 +6,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -217,25 +218,25 @@ public final class Discovery {
         return new Device(name, ip, netmask, gateway, family, f.source());
     }
 
-    /** Sends an Identify-All request and collects the devices that answer within {@code timeoutMs}, one per MAC address. */
-    public static List<Device> discover(FrameConn conn, long timeoutMs) {
-        return identify(conn, MULTICAST, timeoutMs, false);
+    /** Sends an Identify-All request and collects the devices that answer within {@code timeout}, one per MAC address. */
+    public static List<Device> discover(FrameConn conn, Duration timeout) {
+        return identify(conn, MULTICAST, timeout, false);
     }
 
     /** Asks the device at {@code mac} to identify itself; raises {@link S7TimeoutException} without an answer. */
-    public static Device identify(FrameConn conn, byte[] mac, long timeoutMs) {
-        List<Device> ds = identify(conn, mac, timeoutMs, true);
+    public static Device identify(FrameConn conn, byte[] mac, Duration timeout) {
+        List<Device> ds = identify(conn, mac, timeout, true);
         if (ds.isEmpty()) {
             throw new S7TimeoutException("no DCP answer from " + Hex.encode(mac));
         }
         return ds.get(0);
     }
 
-    private static List<Device> identify(FrameConn conn, byte[] dst, long timeoutMs, boolean one) {
+    private static List<Device> identify(FrameConn conn, byte[] dst, Duration timeout, boolean one) {
         long xid = new SecureRandom().nextInt() & 0xFFFFFFFFL;
         byte[] src = conn.hardwareAddress();
         conn.writeFrame(encodeIdentifyRequest(dst, src, xid));
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        long deadline = System.nanoTime() + Timeouts.millis(timeout) * 1_000_000L;
         List<Device> devices = new ArrayList<>();
         while (System.nanoTime() - deadline < 0) {
             byte[] frame = conn.readFrame(deadline);

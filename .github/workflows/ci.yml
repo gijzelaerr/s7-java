@@ -63,4 +63,7 @@ jobs:
           git clone --quiet https://github.com/gijzelaerr/s7-lean .corpus
           git -C .corpus checkout --quiet "$(cat CORPUS_PIN)"
       - name: The decoder oracle passes the conformance corpus
-        run: python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" java -cp target/classes io.github.gijzelaerr.s7.DecodeOracle
+        run: |
+          separator=$(python -c "import os; print(os.pathsep)")
+          python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" \
+            java -cp "target/classes${separator}target/test-classes" io.github.gijzelaerr.s7.DecodeOracle

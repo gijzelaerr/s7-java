@@ -8,6 +8,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayDeque;
@@ -344,14 +345,19 @@ public final class Server implements AutoCloseable {
         return true;
     }
 
-    /** The CPU state: {@link ServerJobs#CPU_RUN} or {@link ServerJobs#CPU_STOP}. */
-    public synchronized int cpuState() {
-        return cpu;
+    /** The CPU state clients read; a client can start and stop the CPU. */
+    public synchronized CpuState getCpuState() {
+        for (CpuState state : CpuState.values()) {
+            if (state.code() == cpu) {
+                return state;
+            }
+        }
+        return CpuState.UNKNOWN;
     }
 
     /** Sets the CPU state clients read. */
-    public synchronized void setCpuState(int state) {
-        cpu = state;
+    public synchronized void setCpuState(CpuState state) {
+        cpu = state.code();
     }
 
     /** Sets the clock the server reports as the PLC time ({@link LocalDateTime#now()} by default). */
@@ -359,9 +365,9 @@ public final class Server implements AutoCloseable {
         this.clock = clock;
     }
 
-    /** Closes a connection that sends nothing for this long (0, the default: never). */
-    public synchronized void setIdleTimeout(int timeoutMs) {
-        this.idleTimeoutMs = timeoutMs;
+    /** Closes a connection that sends nothing for this long ({@link Duration#ZERO}, the default: never). */
+    public synchronized void setIdleTimeout(Duration timeout) {
+        this.idleTimeoutMs = timeout.isZero() ? 0 : Timeouts.millis(timeout);
     }
 
     /** Listens on all interfaces at {@code port} (102 as a PLC) and serves clients until {@link #stop()}. */

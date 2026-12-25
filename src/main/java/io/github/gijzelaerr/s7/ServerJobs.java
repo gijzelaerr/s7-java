@@ -12,7 +12,7 @@ import java.util.List;
  * communication, read and write var (one item or several), USER_DATA (block lists, block info, SZL, clock,
  * passwords), PLC control, upload and download. {@link Server} runs it over TCP.
  */
-public final class ServerJobs {
+final class ServerJobs {
 
     private ServerJobs() {
     }

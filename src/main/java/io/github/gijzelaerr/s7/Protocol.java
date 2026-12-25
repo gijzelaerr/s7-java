@@ -184,7 +184,7 @@ public final class Protocol {
             offset += 4;
             if (returnCode != 0xFF) {
                 throw new S7ProtocolException(String.format("Multi-read item %d failed: %s (0x%02x)", i,
-                        ErrorCodes.returnCodeDescription(returnCode), returnCode));
+                        ErrorCodes.returnCodeDescription(returnCode), returnCode), returnCode);
             }
             int byteLength = transportSize == 0x04 ? bitLength / 8 : bitLength;
             if (offset + byteLength > raw.length) {
@@ -255,7 +255,8 @@ public final class Protocol {
     /** Raises when a control reply carries an error. */
     public void checkControlResponse(Response response) {
         if (response.errorCode != 0) {
-            throw new S7ProtocolException("PLC control failed with error: " + response.errorCode);
+            throw new S7ProtocolException(String.format("PLC control failed: %s (0x%04x)",
+                    ErrorCodes.protocolErrorMessage(response.errorCode), response.errorCode), response.errorCode);
         }
     }
 
@@ -681,7 +682,7 @@ public final class Protocol {
                 && (data.dataLength == null || data.dataLength == 0);
         if (returnCode != 0xFF && !nullAck) {
             throw new S7ProtocolException(String.format("USERDATA request failed: %s (0x%02x)",
-                    ErrorCodes.returnCodeDescription(returnCode), returnCode));
+                    ErrorCodes.returnCodeDescription(returnCode), returnCode), returnCode);
         }
         if (returnCode == 0xFF && (data.transportSize == null || data.transportSize != 0x09)) {
             throw new S7ProtocolException(String.format(
@@ -841,7 +842,7 @@ public final class Protocol {
         int returnCode = data.returnCodeOr(0);
         if (returnCode != 0xFF) {
             throw new S7ProtocolException(String.format("Read operation failed: %s (0x%02x)",
-                    ErrorCodes.returnCodeDescription(returnCode), returnCode));
+                    ErrorCodes.returnCodeDescription(returnCode), returnCode), returnCode);
         }
         byte[] raw = data.data != null ? data.data : new byte[0];
         validateAreaResponse(response, READ_AREA, 1);
@@ -878,7 +879,8 @@ public final class Protocol {
     public void checkWriteResponse(Response response) {
         if (response.errorCode != 0) {
             throw new S7ProtocolException(
-                    String.format("Write operation failed with S7 error code: 0x%04x", response.errorCode));
+                    String.format("Write operation failed with S7 error code: 0x%04x", response.errorCode),
+                    response.errorCode);
         }
         validateAreaResponse(response, WRITE_AREA, 1);
         if (response.rawData == null || response.rawData.length != 1) {
@@ -887,7 +889,7 @@ public final class Protocol {
         int returnCode = response.data.returnCodeOr(0);
         if (returnCode != 0xFF) {
             throw new S7ProtocolException(String.format("Write operation failed: %s (0x%02x)",
-                    ErrorCodes.returnCodeDescription(returnCode), returnCode));
+                    ErrorCodes.returnCodeDescription(returnCode), returnCode), returnCode);
         }
     }
 

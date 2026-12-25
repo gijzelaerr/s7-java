@@ -88,10 +88,11 @@ class TypedValuesTest {
 
         Db.Row row = new Db.Row(Hex.decode("0007020004026869" + "0000"), spec);
         assertEquals(7, row.get("a"));
-        assertEquals(true, row.get("flag"));
+        assertEquals(true, row.get("flag", Boolean.class));
+        assertThrows(IllegalArgumentException.class, () -> row.get("a", String.class));
         assertEquals("hi", row.get("s"));
         row.set("a", 9);
-        assertArrayEquals(Hex.decode("0009"), java.util.Arrays.copyOf(row.getBytearray(), 2));
+        assertArrayEquals(Hex.decode("0009"), java.util.Arrays.copyOf(row.getData(), 2));
     }
 
     @Test

@@ -103,9 +103,9 @@ class RobustnessTest {
                     s.getInputStream().read();
                 }
             });
-            client.setAutoReconnect(true, 3, 0.01, 2, 0.1);
+            client.setAutoReconnect(true, 3, Duration.ofMillis(10), 2, Duration.ofMillis(100));
             client.connectRouted("127.0.0.1", 0, 2, IsoTcpConnection.parseSubnetId("0152-0013"), 0, 2,
-                    IsoTcpConnection.routingAddress(5), server.getLocalPort(), 2000);
+                    IsoTcpConnection.routingAddress(5), server.getLocalPort(), Duration.ofSeconds(2));
             assertArrayEquals(new byte[] {7}, client.dbRead(1, 0, 1));
             client.disconnect();
             plc.get(10, TimeUnit.SECONDS);
@@ -132,7 +132,7 @@ class RobustnessTest {
                 items.add(Client.Item.read(Area.DB, db, 0, 100));
             }
             S7ProtocolException e = assertThrows(S7ProtocolException.class, () -> client.readMultiVars(items));
-            assertEquals(0x8104, e.errorCode());
+            assertEquals(0x8104, e.getErrorCode().orElseThrow());
             IsoTcpConnection conn = client.getConnection();
             assertFalse(conn.dataAvailable(100), "a reply is left behind");
             assertArrayEquals(new byte[] {9}, client.dbRead(1, 0, 1));
@@ -151,12 +151,41 @@ class RobustnessTest {
         try (Server server = new Server(); Client client = new Client()) {
             server.registerArea(Area.DB, 1, new byte[16]);
             int port = server.start("127.0.0.1", 0);
-            client.setHeartbeatInterval(0.001);
-            client.setParam(Parameter.RECV_TIMEOUT, 500);
+            client.setHeartbeatInterval(Duration.ofMillis(1));
+            client.setReceiveTimeout(Duration.ofMillis(500));
             client.connect("127.0.0.1", 0, 1, port);
             for (int i = 0; i < 5000; i++) {
                 client.dbRead(1, 0, 4);
             }
+        }
+    }
+
+    @Test
+    void compressWaitsLongerThanAnotherRequest() throws Exception {
+        try (ServerSocket server = listen(); Client client = new Client()) {
+            plc(server, ss -> {
+                try (Socket s = ss.accept()) {
+                    handshake(s);
+                    byte[] r = readFrame(s);
+                    Thread.sleep(600);
+                    sendTpdu(s, true, new byte[] {0x32, 3, 0, 0, r[7], r[8], 0, 1, 0, 0, 0, 0, 0x28});
+                    s.getInputStream().read();
+                }
+            });
+            client.setReceiveTimeout(Duration.ofMillis(200));
+            client.connect("127.0.0.1", 0, 1, server.getLocalPort());
+            client.compress(Duration.ofSeconds(5));
+            assertEquals(200, client.getConnection().timeoutMs());
+        }
+    }
+
+    @Test
+    void connectWaitsForTheConnectTimeout() throws Exception {
+        try (ServerSocket server = listen(); Client client = new Client()) {
+            client.setConnectTimeout(Duration.ofMillis(200)); // nothing answers the connection request
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> assertThrows(S7Exception.class,
+                    () -> client.connect("127.0.0.1", 0, 1, server.getLocalPort())));
+            assertThrows(IllegalArgumentException.class, () -> client.setConnectTimeout(Duration.ZERO));
         }
     }
 
@@ -174,7 +203,7 @@ class RobustnessTest {
             server.registerArea(Area.DB, 1, new byte[4]);
             client.connect("127.0.0.1", 0, 1, server.start("127.0.0.1", 0));
             server.lockArea(Area.DB, 1);
-            CompletableFuture<Integer> write = client.asDbWrite(1, 0, new byte[] {1});
+            CompletableFuture<Void> write = client.asDbWrite(1, 0, new byte[] {1});
             Thread.sleep(200); // let the request reach the lock
             assertTimeoutPreemptively(Duration.ofSeconds(3), server::stop);
             assertThrows(Exception.class, () -> write.get(5, TimeUnit.SECONDS));
@@ -200,11 +229,11 @@ class RobustnessTest {
                     }
                 }
             });
-            client.setParam(Parameter.RECV_TIMEOUT, 500);
+            client.setReceiveTimeout(Duration.ofMillis(500));
             client.connect("127.0.0.1", 0, 1, server.getLocalPort());
             assertTimeoutPreemptively(Duration.ofSeconds(3),
                     () -> assertThrows(S7ConnectionException.class, () -> client.dbRead(1, 0, 4)));
-            assertFalse(client.getConnected());
+            assertFalse(client.isConnected());
             plc.get(5, TimeUnit.SECONDS);
         }
     }

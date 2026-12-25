@@ -115,7 +115,7 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
         return !(key instanceof Number n) || n.doubleValue() != 0;
     }
 
-    public int dbNumber() {
+    public int getDbNumber() {
         return dbNumber;
     }
 
@@ -154,7 +154,7 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
         this.data = data;
     }
 
-    public byte[] getBytearray() {
+    public byte[] getData() {
         return data;
     }
 
@@ -239,8 +239,8 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
             this(buffer, specification, 0, 0, 0);
         }
 
-        public byte[] getBytearray() {
-            return db != null ? db.getBytearray() : buffer;
+        public byte[] getData() {
+            return db != null ? db.getData() : buffer;
         }
 
         /** The value of field {@code key}. */
@@ -250,6 +250,15 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
                 throw new IllegalArgumentException("no field '" + key + "'");
             }
             return getValue(e.index(), e.type());
+        }
+
+        /**
+         * The value of field {@code key} as a {@code type}: {@code int speed = row.get("speed", Integer.class)}.
+         *
+         * @throws IllegalArgumentException when the field's value is of another Java type
+         */
+        public <T> T get(String key, Class<T> type) {
+            return Tags.typed("field '" + key + "'", get(key), type);
         }
 
         /** Sets field {@code key}. */
@@ -270,7 +279,7 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
         }
 
         public boolean unchanged(byte[] other) {
-            return java.util.Arrays.equals(getBytearray(), other);
+            return java.util.Arrays.equals(getData(), other);
         }
 
         public int getOffset(String byteIndex) {
@@ -295,7 +304,7 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
 
         /** The value at {@code byteIndex} of {@code type} ({@code get_value}). */
         public Object getValue(String byteIndex, String type) {
-            byte[] b = getBytearray();
+            byte[] b = getData();
             String t = type.toUpperCase(Locale.ROOT);
             if (t.equals("BOOL")) {
                 String[] p = bit(byteIndex);
@@ -358,7 +367,7 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
 
         /** Sets the value at {@code byteIndex} of {@code type} ({@code set_value}). */
         public void setValue(String byteIndex, String type, Object value) {
-            byte[] b = getBytearray();
+            byte[] b = getData();
             String t = type.toUpperCase(Locale.ROOT);
             if (t.equals("BOOL") && value instanceof Boolean bool) {
                 String[] p = bit(byteIndex);
@@ -474,12 +483,12 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
             if (rowSize < 0) {
                 throw new IllegalArgumentException("row_size must be greater equal zero.");
             }
-            byte[] b = getBytearray();
+            byte[] b = getData();
             int from = dbOffset + rowOffset;
             int to = Math.min(b.length, dbOffset + rowSize);
             byte[] slice = java.util.Arrays.copyOfRange(b, Math.min(from, to), to);
             if (area == Area.DB) {
-                client.dbWrite(db.dbNumber(), from, slice);
+                client.dbWrite(db.getDbNumber(), from, slice);
             } else {
                 client.writeArea(area, 0, from, slice);
             }
@@ -493,9 +502,9 @@ public final class Db implements Iterable<Map.Entry<String, Db.Row>> {
             if (rowSize < 0) {
                 throw new IllegalArgumentException("row_size must be greater equal zero.");
             }
-            byte[] read = area == Area.DB ? client.dbRead(db.dbNumber(), dbOffset, rowSize)
+            byte[] read = area == Area.DB ? client.dbRead(db.getDbNumber(), dbOffset, rowSize)
                     : client.readArea(area, 0, dbOffset, rowSize);
-            System.arraycopy(read, 0, getBytearray(), dbOffset, read.length);
+            System.arraycopy(read, 0, getData(), dbOffset, read.length);
         }
 
         /** The field names, in specification order. */

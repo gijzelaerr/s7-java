@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
@@ -37,14 +38,14 @@ class PartnerPeerTest {
             String line = out.readLine();
             assertTrue(line != null && line.startsWith("PORT "), "peer said " + line);
             int port = Integer.parseInt(line.substring(5).trim());
-            try (Partner partner = Partner.connect("127.0.0.1", port, 0x0102, 0x0100, 480, 10000)) {
+            try (Partner partner = Partner.connect("127.0.0.1", port, 0x0102, 0x0100, 480, Duration.ofSeconds(10))) {
                 for (int size : new int[] {10, 440, 445, 2000, 65534}) {
                     byte[] block = new byte[size];
                     for (int i = 0; i < size; i++) {
                         block[i] = (byte) (i * 13);
                     }
                     partner.bSend(41, block);
-                    PartnerFrames.Received got = partner.receive(10000);
+                    Partner.Received got = partner.receive(Duration.ofSeconds(10));
                     byte[] want = new byte[size];
                     for (int i = 0; i < size; i++) {
                         want[size - 1 - i] = block[i];
@@ -54,7 +55,7 @@ class PartnerPeerTest {
                     assertArrayEquals(want, got.items().get(0), "echo of " + size + " bytes");
                 }
                 partner.uSend(5, new byte[] {1, 2, 3}, new byte[] {4}, new byte[] {5, 6});
-                PartnerFrames.Received got = partner.receive(10000);
+                Partner.Received got = partner.receive(Duration.ofSeconds(10));
                 assertTrue(got.usend());
                 assertEquals(6, got.rid());
                 assertEquals(3, got.items().size());
@@ -74,8 +75,8 @@ class PartnerPeerTest {
     void passiveEndAcceptsAPythonActivePartner() throws Exception {
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             Process p = peer("active", Integer.toString(server.getLocalPort()));
-            try (Partner partner = Partner.accept(server, 480, 10000)) {
-                PartnerFrames.Received got = partner.receive(10000);
+            try (Partner partner = Partner.accept(server, 480, Duration.ofSeconds(10))) {
+                Partner.Received got = partner.receive(Duration.ofSeconds(10));
                 assertFalse(got.usend());
                 assertEquals(7, got.rid());
                 byte[] block = got.items().get(0);

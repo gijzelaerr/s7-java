@@ -1,5 +1,6 @@
 package io.github.gijzelaerr.s7;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -37,10 +38,10 @@ public class Client implements AutoCloseable {
     /** At most this many items go in one multi-variable request. */
     public static final int MAX_VARS = 20;
 
-    /** A listener told about each PLC operation: its name, duration in seconds and whether it failed. */
+    /** A listener told about each PLC operation: its name, how long it took and whether it failed. */
     @FunctionalInterface
     public interface OperationListener {
-        void onOperation(String operation, double seconds, boolean error);
+        void onOperation(String operation, Duration duration, boolean error);
     }
 
     /** One area access of {@link #readMultiVars} or {@link #writeMultiVars}. */
@@ -81,7 +82,8 @@ public class Client implements AutoCloseable {
     protected int connectionType = 1;
     /** The route of a routed connection, which a reconnect needs too; null for a direct one. */
     private Route route;
-    private volatile int execTime;
+    private volatile long execTime;
+    private int connectTimeoutMs = 5000;
     private final Object asLock = new Object();
     private java.util.function.BiConsumer<AsyncOp, Throwable> asCallback;
     private CompletableFuture<?> asJob;
@@ -90,6 +92,7 @@ public class Client implements AutoCloseable {
     private int multiReadMaxGap = 5;
     private boolean useOptimizer = true;
     private int maxParallel = 1;
+    private boolean maxParallelSet;
     private OptimizationPlan optPlan;
 
     private boolean autoReconnect;
@@ -128,14 +131,18 @@ public class Client implements AutoCloseable {
 
     // ----- configuration ----------------------------------------------------------------------------------------
 
-    /** Reconnects automatically (with exponential backoff) when the connection is lost during an operation. */
-    public Client setAutoReconnect(boolean enabled, int maxRetries, double retryDelaySeconds, double backoffFactor,
-            double maxDelaySeconds) {
+    /**
+     * Reconnects automatically when the connection is lost during an operation: at most {@code maxRetries} times,
+     * waiting {@code retryDelay} after the first failure and {@code backoffFactor} times longer after each next one,
+     * up to {@code maxDelay}.
+     */
+    public Client setAutoReconnect(boolean enabled, int maxRetries, Duration retryDelay, double backoffFactor,
+            Duration maxDelay) {
         this.autoReconnect = enabled;
         this.maxRetries = maxRetries;
-        this.retryDelay = retryDelaySeconds;
+        this.retryDelay = Timeouts.seconds(retryDelay);
         this.backoffFactor = backoffFactor;
-        this.maxDelay = maxDelaySeconds;
+        this.maxDelay = Timeouts.seconds(maxDelay);
         return this;
     }
 
@@ -144,9 +151,21 @@ public class Client implements AutoCloseable {
         return this;
     }
 
-    /** Probes the connection every {@code seconds} (0 disables) from a background thread. */
-    public Client setHeartbeatInterval(double seconds) {
-        this.heartbeatInterval = seconds;
+    /** Probes the connection at this interval ({@link Duration#ZERO} disables) from a background thread. */
+    public Client setHeartbeatInterval(Duration interval) {
+        this.heartbeatInterval = Timeouts.seconds(interval);
+        return this;
+    }
+
+    /** How long {@link #connect} waits for the TCP connection and its COTP confirmation (5 seconds). */
+    public Client setConnectTimeout(Duration timeout) {
+        this.connectTimeoutMs = Timeouts.millis(timeout);
+        return this;
+    }
+
+    /** How long a request waits for its reply (5 seconds), as {@link Parameter#RECV_TIMEOUT}. */
+    public Client setReceiveTimeout(Duration timeout) {
+        setParam(Parameter.RECV_TIMEOUT, Timeouts.millis(timeout));
         return this;
     }
 
@@ -177,7 +196,7 @@ public class Client implements AutoCloseable {
         return this;
     }
 
-    public boolean useOptimizer() {
+    public boolean isUseOptimizer() {
         return useOptimizer;
     }
 
@@ -187,13 +206,17 @@ public class Client implements AutoCloseable {
         return this;
     }
 
-    /** How many optimized requests may be in flight at once (set from the PDU size on connect). */
+    /** How many optimized requests may be in flight at once; connecting picks 1 to 8 by the PDU size unless this is set. */
     public Client setMaxParallel(int requests) {
+        if (requests < 1) {
+            throw new IllegalArgumentException("At least one request must be in flight, got " + requests);
+        }
         this.maxParallel = requests;
+        this.maxParallelSet = true;
         return this;
     }
 
-    public int maxParallel() {
+    public int getMaxParallel() {
         return maxParallel;
     }
 
@@ -220,7 +243,7 @@ public class Client implements AutoCloseable {
         return params.getOrDefault(param, 0);
     }
 
-    public int setParam(Parameter param, int value) {
+    public void setParam(Parameter param, int value) {
         if (param == Parameter.REMOTE_PORT && connected) {
             throw new S7Exception("Cannot change RemotePort while connected");
         }
@@ -237,7 +260,6 @@ public class Client implements AutoCloseable {
             }
         }
         params.put(param, value);
-        return 0;
     }
 
     private int receiveTimeout() {
@@ -248,17 +270,17 @@ public class Client implements AutoCloseable {
         return pduLength;
     }
 
-    /** How long the last operation (or the whole last asynchronous job) took, in milliseconds ({@code Cli_GetExecTime}). */
-    public int getExecTime() {
-        return execTime;
+    /** How long the last operation (or the whole last asynchronous job) took ({@code Cli_GetExecTime}). */
+    public Duration getExecTime() {
+        return Duration.ofNanos(execTime);
     }
 
-    public String host() {
+    public String getHost() {
         return host;
     }
 
     /** Whether the client believes it is connected and the socket still looks open. */
-    public boolean getConnected() {
+    public boolean isConnected() {
         return connected && connection != null && connection.checkConnection();
     }
 
@@ -299,7 +321,7 @@ public class Client implements AutoCloseable {
             conn.setRouting(route.subnet(), route.rack(), route.slot(), route.address(), connectionType);
             conn.connect(route.timeoutMs());
         } else {
-            conn.connect(5000);
+            conn.connect(connectTimeoutMs);
             conn.setReceiveTimeout(receiveTimeout());
         }
         return conn;
@@ -326,10 +348,10 @@ public class Client implements AutoCloseable {
             setupCommunication();
             connected = true;
             alive = true;
-            execTime = (int) ((System.nanoTime() - start) / 1_000_000);
+            execTime = System.nanoTime() - start;
             LOG.info("Connected to " + address + ":" + tcpPort + " rack " + rack + " slot " + slot);
             startHeartbeat();
-            if (useOptimizer) {
+            if (useOptimizer && !maxParallelSet) {
                 autoTuneParallel();
             }
         } catch (RuntimeException e) {
@@ -347,11 +369,13 @@ public class Client implements AutoCloseable {
      *
      * @param subnet the S7 subnet ID of the target network, from {@link IsoTcpConnection#parseSubnetId}
      * @param destAddress the target's address on its subnet, from {@link IsoTcpConnection#routingAddress}
+     * @param timeout how long connecting and each reply may take
      */
     public Client connectRouted(String address, int routerRack, int routerSlot, int[] subnet, int destRack,
-            int destSlot, byte[] destAddress, int tcpPort, int timeoutMs) {
+            int destSlot, byte[] destAddress, int tcpPort, Duration timeout) {
         checkRackSlot(routerRack, routerSlot);
         checkRackSlot(destRack, destSlot);
+        int timeoutMs = Timeouts.millis(timeout);
         disconnect();
         this.route = new Route(subnet.clone(), destRack, destSlot, destAddress.clone(), timeoutMs);
         this.host = address;
@@ -369,7 +393,7 @@ public class Client implements AutoCloseable {
             connected = true;
             alive = true;
             startHeartbeat();
-            execTime = (int) ((System.nanoTime() - start) / 1_000_000);
+            execTime = System.nanoTime() - start;
         } catch (RuntimeException e) {
             disconnect();
             if (e instanceof S7Exception) {
@@ -381,7 +405,7 @@ public class Client implements AutoCloseable {
     }
 
     /** Disconnects; safe to call when not connected. */
-    public int disconnect() {
+    public void disconnect() {
         stopHeartbeat();
         if (connection != null) {
             connection.disconnect();
@@ -390,7 +414,6 @@ public class Client implements AutoCloseable {
         connected = false;
         alive = false;
         optPlan = null;
-        return 0;
     }
 
     @Override
@@ -432,7 +455,7 @@ public class Client implements AutoCloseable {
     }
 
     private void requireConnected() {
-        if (!getConnected()) {
+        if (!isConnected()) {
             throw new S7ConnectionException("Not connected to PLC");
         }
     }
@@ -653,6 +676,13 @@ public class Client implements AutoCloseable {
         }
     }
 
+    private void instrumented(String operation, Runnable body) {
+        this.<Void>instrumented(operation, () -> {
+            body.run();
+            return null;
+        });
+    }
+
     private <T> T instrumented(String operation, Supplier<T> body) {
         int depth = operationDepth.get();
         operationDepth.set(depth + 1);
@@ -666,7 +696,7 @@ public class Client implements AutoCloseable {
             operationDepth.set(depth);
             if (depth == 0 && onOperation != null) {
                 try {
-                    onOperation.onOperation(operation, (System.nanoTime() - start) / 1e9, error);
+                    onOperation.onOperation(operation, Duration.ofNanos(System.nanoTime() - start), error);
                 } catch (RuntimeException e) {
                     LOG.log(Level.WARNING, "on_operation callback failed", e);
                 }
@@ -722,7 +752,7 @@ public class Client implements AutoCloseable {
                 Response response = sendReceiveWithReconnect(
                         () -> protocol.buildReadRequest(area, dbNumber, start, w, size), true);
                 byte[] values = protocol.extractReadData(response, w, size);
-                execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+                execTime = System.nanoTime() - t0;
                 return values;
             }
             java.io.ByteArrayOutputStream result = new java.io.ByteArrayOutputStream();
@@ -737,19 +767,19 @@ public class Client implements AutoCloseable {
                 offset += chunk;
                 remaining -= chunk;
             }
-            execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
+            execTime = System.nanoTime() - t0;
             return result.toByteArray();
         });
     }
 
     /** Writes bytes with the area's default word length. */
-    public int writeArea(Area area, int dbNumber, int start, byte[] data) {
-        return writeArea(area, dbNumber, start, data, null);
+    public void writeArea(Area area, int dbNumber, int start, byte[] data) {
+        writeArea(area, dbNumber, start, data, null);
     }
 
     /** Writes data, split into as many requests as the PDU needs. */
-    public int writeArea(Area area, int dbNumber, int start, byte[] data, WordLen wordLen) {
-        return instrumented("write_area", () -> {
+    public void writeArea(Area area, int dbNumber, int start, byte[] data, WordLen wordLen) {
+        instrumented("write_area", () -> {
             long t0 = System.nanoTime();
             WordLen w = wordLen != null ? wordLen : area.defaultWordLen();
             int maxChunk = writeChunkBytes(w, data.length);
@@ -759,8 +789,8 @@ public class Client implements AutoCloseable {
                 Response response = sendReceiveWithReconnect(
                         () -> protocol.buildWriteRequest(area, dbNumber, start, w, copy), false);
                 protocol.checkWriteResponse(response);
-                execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
-                return 0;
+                execTime = System.nanoTime() - t0;
+                return;
             }
             int offset = 0;
             int remaining = data.length;
@@ -774,8 +804,7 @@ public class Client implements AutoCloseable {
                 offset += chunk;
                 remaining -= chunk;
             }
-            execTime = (int) ((System.nanoTime() - t0) / 1_000_000);
-            return 0;
+            execTime = System.nanoTime() - t0;
         });
     }
 
@@ -783,32 +812,36 @@ public class Client implements AutoCloseable {
         return readArea(Area.DB, dbNumber, start, size);
     }
 
-    public int dbWrite(int dbNumber, int start, byte[] data) {
+    public void dbWrite(int dbNumber, int start, byte[] data) {
         writeArea(Area.DB, dbNumber, start, data);
-        return 0;
     }
 
     // ----- typed access -----------------------------------------------------------------------------------------
 
-    /** Reads {@code count} values of a single-value {@code struct} format such as {@code ">f"} or {@code ">h"}. */
-    public List<Object> dbReadArray(int dbNumber, int start, int count, String fmt) {
+    /**
+     * Reads {@code count} values of a single-value {@code struct} format as {@code type}: {@code ">f"} gives
+     * {@link Float}s and {@code ">h"} {@link Integer}s, for example. {@code Object.class} takes any value.
+     *
+     * @throws IllegalArgumentException when the format's values are of another Java type
+     */
+    public <T> List<T> dbReadArray(int dbNumber, int start, int count, String fmt, Class<T> type) {
         StructFormat f = StructFormat.of(fmt);
         byte[] data = dbRead(dbNumber, start, f.size() * count);
-        List<Object> out = new ArrayList<>();
+        List<T> out = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            out.add(f.unpack(data, i * f.size()));
+            out.add(Tags.typed("struct format " + fmt, f.unpack(data, i * f.size()), type));
         }
         return out;
     }
 
     /** Writes values packed with a single-value {@code struct} format such as {@code ">f"}. */
-    public int dbWriteArray(int dbNumber, int start, List<?> values, String fmt) {
+    public <T> void dbWriteArray(int dbNumber, int start, List<T> values, String fmt) {
         StructFormat f = StructFormat.of(fmt);
         byte[] data = new byte[f.size() * values.size()];
         for (int i = 0; i < values.size(); i++) {
             f.pack(data, i * f.size(), values.get(i));
         }
-        return dbWrite(dbNumber, start, data);
+        dbWrite(dbNumber, start, data);
     }
 
     private static Tag resolve(Tag tag) {
@@ -819,32 +852,65 @@ public class Client implements AutoCloseable {
         return tag;
     }
 
-    /** Reads a typed value at a PLC4X address such as {@code DB1:10:INT} ({@code Tag.from_string}). */
-    public Object readTag(String address) {
-        return readTag(Tags.parsePlc4x(address, ""));
+    /**
+     * Reads the value at a PLC4X address such as {@code DB1:10:INT}, as {@link #readTag(Tag, Class)}:
+     * {@code int speed = client.readTag("DB1:10:INT", Integer.class)}.
+     */
+    public <T> T readTag(String address, Class<T> type) {
+        return readTag(Tags.parsePlc4x(address, ""), type);
     }
 
-    public Object readTag(Tag tag) {
-        return readTag(tag, java.nio.charset.StandardCharsets.ISO_8859_1);
+    /**
+     * Reads a tag's value as a {@code type}; see {@link Tags} for the Java type of each S7 type. {@code Object.class}
+     * takes any value, for a tag whose type is only known when the program runs.
+     *
+     * @throws IllegalArgumentException when the tag's values are of another Java type
+     */
+    public <T> T readTag(Tag tag, Class<T> type) {
+        return readTag(tag, type, java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
-    /** Reads a typed value; see {@link Tags} for the Java type of each S7 type. */
-    public Object readTag(Tag tag, java.nio.charset.Charset encoding) {
+    /** Reads a tag's value, with STRING and CHAR bytes in {@code encoding}. */
+    public <T> T readTag(Tag tag, Class<T> type, java.nio.charset.Charset encoding) {
+        return Tags.typed(tag.toString(), readTagValue(tag, encoding), type);
+    }
+
+    /**
+     * Reads the values of an array tag such as {@code DB1:10:INT[4]}.
+     *
+     * @throws IllegalArgumentException when the tag is not an array or its values are of another Java type
+     */
+    public <T> List<T> readTagArray(Tag tag, Class<T> type) {
+        List<?> values = Tags.typed(tag.toString(), readTagValue(tag, java.nio.charset.StandardCharsets.ISO_8859_1),
+                List.class);
+        List<T> out = new ArrayList<>();
+        for (Object value : values) {
+            out.add(Tags.typed(tag.toString(), value, type));
+        }
+        return out;
+    }
+
+    /** {@link #readTagArray(Tag, Class)} at a PLC4X address. */
+    public <T> List<T> readTagArray(String address, Class<T> type) {
+        return readTagArray(Tags.parsePlc4x(address, ""), type);
+    }
+
+    private Object readTagValue(Tag tag, java.nio.charset.Charset encoding) {
         Tag t = resolve(tag);
         byte[] data = readArea(t.area(), t.dbNumber(), t.byteOffset(), t.size());
         return Tags.decodeTag(t, data, encoding);
     }
 
-    public int writeTag(String address, Object value) {
-        return writeTag(Tags.parsePlc4x(address, ""), value);
+    public void writeTag(String address, Object value) {
+        writeTag(Tags.parsePlc4x(address, ""), value);
     }
 
-    public int writeTag(Tag tag, Object value) {
-        return writeTag(tag, value, java.nio.charset.StandardCharsets.ISO_8859_1);
+    public void writeTag(Tag tag, Object value) {
+        writeTag(tag, value, java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
     /** Writes a typed value; a BOOL write reads the byte first to keep its other bits. */
-    public int writeTag(Tag tag, Object value, java.nio.charset.Charset encoding) {
+    public void writeTag(Tag tag, Object value, java.nio.charset.Charset encoding) {
         Tag t = resolve(tag);
         int size = t.size();
         byte[] buf = new byte[size];
@@ -853,22 +919,17 @@ public class Client implements AutoCloseable {
             System.arraycopy(current, 0, buf, 0, Math.min(size, current.length));
         }
         Tags.encodeTag(t, buf, value, encoding);
-        return writeArea(t.area(), t.dbNumber(), t.byteOffset(), buf);
+        writeArea(t.area(), t.dbNumber(), t.byteOffset(), buf);
     }
 
-    /** Reads several tags (PLC4X address strings or {@link Tag}s) in as few requests as possible. */
-    public List<Object> readTags(List<?> tags) {
+    /** Reads several tags in as few requests as possible; {@link Tags#parseTag} makes a tag of an address. */
+    public List<Object> readTags(List<Tag> tags) {
         return readTags(tags, java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
-    public List<Object> readTags(List<?> tags, java.nio.charset.Charset encoding) {
-        List<Tag> resolved = new ArrayList<>();
-        for (Object o : tags) {
-            resolved.add(o instanceof Tag t ? t : Tags.parsePlc4x(o.toString(), ""));
-        }
-        for (Tag t : resolved) {
-            resolve(t);
-        }
+    public List<Object> readTags(List<Tag> tags, java.nio.charset.Charset encoding) {
+        List<Tag> resolved = List.copyOf(tags);
+        resolved.forEach(Client::resolve);
         List<Item> items = new ArrayList<>();
         for (Tag t : resolved) {
             items.add(new Item(t.area(), t.dbNumber(), t.byteOffset(), t.size(), null));
@@ -1010,12 +1071,12 @@ public class Client implements AutoCloseable {
         } catch (S7Exception e) {
             throw new S7Exception("db_get failed for DB" + dbNumber + " with auto-detected size " + size
                     + ". Some PLCs (e.g. S7-1200) report incorrect MC7Size in block info. Try passing the actual DB "
-                    + "size explicitly", e);
+                    + "size explicitly", e.errorCodeOrNull(), e);
         }
     }
 
     /** Fills a DB with one byte value; with {@code size} 0 the size comes from the block info. */
-    public int dbFill(int dbNumber, int filler, int size) {
+    public void dbFill(int dbNumber, int filler, int size) {
         if (size <= 0) {
             BlockInfo info = getBlockInfo(Block.DB, dbNumber);
             size = info.mc7Size() > 0 ? info.mc7Size() : 65536;
@@ -1023,11 +1084,11 @@ public class Client implements AutoCloseable {
         byte[] data = new byte[size];
         Arrays.fill(data, (byte) filler);
         try {
-            return dbWrite(dbNumber, 0, data);
+            dbWrite(dbNumber, 0, data);
         } catch (S7Exception e) {
             throw new S7Exception("db_fill failed for DB" + dbNumber + " with auto-detected size " + size
                     + ". Some PLCs (e.g. S7-1200) report incorrect MC7Size in block info. Try passing the actual DB "
-                    + "size explicitly", e);
+                    + "size explicitly", e.errorCodeOrNull(), e);
         }
     }
 
@@ -1035,24 +1096,24 @@ public class Client implements AutoCloseable {
         return readArea(Area.PA, 0, start, size);
     }
 
-    public int abWrite(int start, byte[] data) {
-        return writeArea(Area.PA, 0, start, data);
+    public void abWrite(int start, byte[] data) {
+        writeArea(Area.PA, 0, start, data);
     }
 
     public byte[] ebRead(int start, int size) {
         return readArea(Area.PE, 0, start, size);
     }
 
-    public int ebWrite(int start, int size, byte[] data) {
-        return writeArea(Area.PE, 0, start, Arrays.copyOf(data, Math.min(size, data.length)));
+    public void ebWrite(int start, byte[] data) {
+        writeArea(Area.PE, 0, start, data);
     }
 
     public byte[] mbRead(int start, int size) {
         return readArea(Area.MK, 0, start, size);
     }
 
-    public int mbWrite(int start, int size, byte[] data) {
-        return writeArea(Area.MK, 0, start, Arrays.copyOf(data, Math.min(size, data.length)));
+    public void mbWrite(int start, byte[] data) {
+        writeArea(Area.MK, 0, start, data);
     }
 
     /** Reads {@code size} timers (two bytes each). */
@@ -1060,12 +1121,9 @@ public class Client implements AutoCloseable {
         return readArea(Area.TM, 0, start, size);
     }
 
-    public int tmWrite(int start, int size, byte[] data) {
-        if (data.length != size * 2) {
-            throw new IllegalArgumentException(
-                    "Data length " + data.length + " doesn't match size " + size * 2);
-        }
-        return writeArea(Area.TM, 0, start, data);
+    /** Writes timers from number {@code start}, two bytes each. */
+    public void tmWrite(int start, byte[] data) {
+        writeArea(Area.TM, 0, start, data);
     }
 
     /** Reads {@code size} counters (two bytes each). */
@@ -1073,12 +1131,9 @@ public class Client implements AutoCloseable {
         return readArea(Area.CT, 0, start, size);
     }
 
-    public int ctWrite(int start, int size, byte[] data) {
-        if (data.length != size * 2) {
-            throw new IllegalArgumentException(
-                    "Data length " + data.length + " doesn't match size " + size * 2);
-        }
-        return writeArea(Area.CT, 0, start, data);
+    /** Writes counters from number {@code start}, two bytes each. */
+    public void ctWrite(int start, byte[] data) {
+        writeArea(Area.CT, 0, start, data);
     }
 
     // ----- multi-variable access --------------------------------------------------------------------------------
@@ -1273,11 +1328,8 @@ public class Client implements AutoCloseable {
     }
 
     /** Writes several items, each with its own request (at most {@link #MAX_VARS}). */
-    public int writeMultiVars(List<Item> items) {
-        return instrumented("write_multi_vars", () -> {
-            if (items.isEmpty()) {
-                return 0;
-            }
+    public void writeMultiVars(List<Item> items) {
+        instrumented("write_multi_vars", () -> {
             if (items.size() > MAX_VARS) {
                 throw new IllegalArgumentException(
                         "Too many items: " + items.size() + " exceeds MAX_VARS (" + MAX_VARS + ")");
@@ -1289,7 +1341,6 @@ public class Client implements AutoCloseable {
             for (Item it : items) {
                 writeArea(it.area(), it.dbNumber(), it.start(), it.data());
             }
-            return 0;
         });
     }
 
@@ -1299,7 +1350,7 @@ public class Client implements AutoCloseable {
         int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
         if (code != 0xFF) {
             throw new S7ProtocolException(String.format("%s failed: %s (0x%02x)", what,
-                    ErrorCodes.returnCodeDescription(code), code));
+                    ErrorCodes.returnCodeDescription(code), code), code);
         }
     }
 
@@ -1456,8 +1507,8 @@ public class Client implements AutoCloseable {
      * Downloads a block as a DB; {@code blockNum} -1 takes the number from the block's bytes 6-7. The PLC drives the
      * transfer; a failure after it started closes the connection.
      */
-    public int download(byte[] data, int blockNum) {
-        return instrumented("download", () -> {
+    public void download(byte[] data, int blockNum) {
+        instrumented("download", () -> {
             requireConnected();
             int number = blockNum;
             if (number == -1) {
@@ -1505,52 +1556,67 @@ public class Client implements AutoCloseable {
             } finally {
                 lock.unlock();
             }
-            return 0;
         });
     }
 
     /** Deletes a block (PI service {@code _DELE}). */
-    public int delete(Block blockType, int blockNum) {
+    public void delete(Block blockType, int blockNum) {
         requireConnected();
         Response response = sendReceive(protocol.buildDeleteBlockRequest(blockType.code(), blockNum));
         protocol.checkControlResponse(response);
-        return 0;
     }
 
     // ----- CPU control ------------------------------------------------------------------------------------------
 
-    private int control(String operation) {
+    private void control(String operation) {
         Response response = sendReceive(protocol.buildPlcControlRequest(operation));
         protocol.checkControlResponse(response);
-        return 0;
     }
 
-    public int plcStop() {
-        return control("stop");
+    /** {@link #control} for an operation that may take longer than another request. */
+    private void control(String operation, Duration timeout) {
+        int timeoutMs = Timeouts.millis(timeout);
+        lock.lock();
+        try {
+            IsoTcpConnection conn = getConnection();
+            int before = conn.timeoutMs();
+            conn.setReceiveTimeout(timeoutMs);
+            try {
+                control(operation);
+            } finally {
+                conn.setReceiveTimeout(before);
+            }
+        } finally {
+            lock.unlock();
+        }
     }
 
-    public int plcHotStart() {
-        return control("hot_start");
+    public void plcStop() {
+        control("stop");
     }
 
-    public int plcColdStart() {
-        return control("cold_start");
+    public void plcHotStart() {
+        control("hot_start");
     }
 
-    /** Compresses the PLC memory ({@code timeoutMs} is accepted for compatibility). */
-    public int compress(int timeoutMs) {
+    public void plcColdStart() {
+        control("cold_start");
+    }
+
+    /** Compresses the PLC memory, waiting at most {@code timeout} for the PLC to finish. */
+    public void compress(Duration timeout) {
         requireConnected();
-        return control("compress");
+        control("compress", timeout);
     }
 
-    /** Copies RAM to ROM ({@code timeoutMs} is accepted for compatibility). */
-    public int copyRamToRom(int timeoutMs) {
+    /** Copies RAM to ROM, waiting at most {@code timeout} for the PLC to finish. */
+    public void copyRamToRom(Duration timeout) {
         requireConnected();
-        return control("copy_ram_to_rom");
+        control("copy_ram_to_rom", timeout);
     }
 
-    /** The CPU state: {@link Szl#RUN}, {@link Szl#STOP} or {@link Szl#UNKNOWN} (SZL 0x0424). */
-    public String getCpuState() {
+    /** The CPU state (SZL 0x0424). */
+    public CpuState getCpuState() {
         return Szl.cpuState(readSzl(0x0424, 0).payload());
     }
 
@@ -1561,16 +1627,15 @@ public class Client implements AutoCloseable {
         return protocol.parseGetClockResponse(response);
     }
 
-    public int setPlcDateTime(LocalDateTime dt) {
+    public void setPlcDateTime(LocalDateTime dt) {
         requireConnected();
         Response response = sendReceive(protocol.buildSetClockRequest(dt));
         protocol.checkUserDataResponse(response, Protocol.GROUP_TIME, Protocol.SUB_SET_CLOCK, true);
-        return 0;
     }
 
-    public int setPlcSystemDateTime() {
+    public void setPlcSystemDateTime() {
         requireConnected();
-        return setPlcDateTime(LocalDateTime.now());
+        setPlcDateTime(LocalDateTime.now());
     }
 
     // ----- SZL and identification -------------------------------------------------------------------------------
@@ -1580,11 +1645,7 @@ public class Client implements AutoCloseable {
         requireConnected();
         Response response = sendReceive(protocol.buildReadSzlRequest(szlId, index));
         protocol.checkUserDataResponse(response, Protocol.GROUP_SZL, Protocol.SUB_READ_SZL, false);
-        int code = response.data != null ? response.data.returnCodeOr(0xFF) : 0xFF;
-        if (code != 0xFF) {
-            throw new S7ProtocolException(String.format("Read SZL failed: %s (0x%02x)",
-                    ErrorCodes.returnCodeDescription(code), code));
-        }
+        checkDataReturnCode(response, "Read SZL");
         byte[] data = collectFragments(response, Protocol.GROUP_SZL, Protocol.SUB_READ_SZL, true);
         return new Szl(data.length, 1, Arrays.copyOf(data, Math.min(data.length, Szl.MAX_DATA)));
     }
@@ -1710,19 +1771,17 @@ public class Client implements AutoCloseable {
     // ----- passwords and raw exchange ---------------------------------------------------------------------------
 
     /** Unlocks a password-protected CPU for this session (at most eight ASCII characters). */
-    public int setSessionPassword(String password) {
+    public void setSessionPassword(String password) {
         requireConnected();
         byte[] encoded = Protocol.encodePassword(password);
         Response response = sendReceiveWithReconnect(() -> protocol.buildSetSessionPasswordRequest(encoded), true);
         protocol.checkUserDataResponse(response, Protocol.GROUP_SECURITY, Protocol.SUB_SET_SESSION_PASSWORD, true);
-        return 0;
     }
 
-    public int clearSessionPassword() {
+    public void clearSessionPassword() {
         requireConnected();
         Response response = sendReceiveWithReconnect(protocol::buildClearSessionPasswordRequest, true);
         protocol.checkUserDataResponse(response, Protocol.GROUP_SECURITY, Protocol.SUB_CLEAR_SESSION_PASSWORD, true);
-        return 0;
     }
 
     /** Sends a raw S7 PDU and returns the raw reply PDU. */
@@ -1778,7 +1837,7 @@ public class Client implements AutoCloseable {
             } catch (Throwable e) {
                 error = e;
             }
-            execTime = (int) ((System.nanoTime() - began) / 1_000_000);
+            execTime = System.nanoTime() - began;
             java.util.function.BiConsumer<AsyncOp, Throwable> callback;
             synchronized (asLock) {
                 callback = asCallback;
@@ -1801,6 +1860,14 @@ public class Client implements AutoCloseable {
         return future;
     }
 
+    /** {@link #asJob(AsyncOp, Supplier)} for an operation without a result. */
+    public CompletableFuture<Void> asJob(AsyncOp op, Runnable body) {
+        return this.<Void>asJob(op, () -> {
+            body.run();
+            return null;
+        });
+    }
+
     /** Whether the last asynchronous job has completed, or none was started ({@code Cli_CheckAsCompletion}). */
     public boolean checkAsCompletion() {
         synchronized (asLock) {
@@ -1809,12 +1876,12 @@ public class Client implements AutoCloseable {
     }
 
     /**
-     * Waits at most {@code timeoutMs} for the last asynchronous job ({@code Cli_WaitAsCompletion}).
+     * Waits at most {@code timeout} for the last asynchronous job ({@code Cli_WaitAsCompletion}).
      *
      * @throws S7TimeoutException when it is still running
      * @throws S7Exception the job's failure
      */
-    public void waitAsCompletion(int timeoutMs) {
+    public void waitAsCompletion(Duration timeout) {
         CompletableFuture<?> job;
         synchronized (asLock) {
             job = asJob;
@@ -1823,9 +1890,9 @@ public class Client implements AutoCloseable {
             return;
         }
         try {
-            job.get(timeoutMs, TimeUnit.MILLISECONDS);
+            job.get(Timeouts.millis(timeout), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            throw new S7TimeoutException("Asynchronous job still running after " + timeoutMs + " ms");
+            throw new S7TimeoutException("Asynchronous job still running after " + timeout.toMillis() + " ms");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new S7Exception("Interrupted while waiting for an asynchronous job", e);
@@ -1843,7 +1910,7 @@ public class Client implements AutoCloseable {
     }
 
     /** {@link #writeArea} as an asynchronous job ({@code Cli_AsWriteArea}). */
-    public CompletableFuture<Integer> asWriteArea(Area area, int dbNumber, int start, byte[] data) {
+    public CompletableFuture<Void> asWriteArea(Area area, int dbNumber, int start, byte[] data) {
         byte[] copy = data.clone();
         return asJob(AsyncOp.WRITE_AREA, () -> writeArea(area, dbNumber, start, copy));
     }
@@ -1854,7 +1921,7 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsDBWrite}. */
-    public CompletableFuture<Integer> asDbWrite(int dbNumber, int start, byte[] data) {
+    public CompletableFuture<Void> asDbWrite(int dbNumber, int start, byte[] data) {
         return asWriteArea(Area.DB, dbNumber, start, data);
     }
 
@@ -1864,9 +1931,9 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsEBWrite}. */
-    public CompletableFuture<Integer> asEbWrite(int start, int size, byte[] data) {
+    public CompletableFuture<Void> asEbWrite(int start, byte[] data) {
         byte[] copy = data.clone();
-        return asJob(AsyncOp.WRITE_AREA, () -> ebWrite(start, size, copy));
+        return asJob(AsyncOp.WRITE_AREA, () -> ebWrite(start, copy));
     }
 
     /** {@code Cli_AsABRead} (process outputs). */
@@ -1875,7 +1942,7 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsABWrite}. */
-    public CompletableFuture<Integer> asAbWrite(int start, byte[] data) {
+    public CompletableFuture<Void> asAbWrite(int start, byte[] data) {
         byte[] copy = data.clone();
         return asJob(AsyncOp.WRITE_AREA, () -> abWrite(start, copy));
     }
@@ -1886,9 +1953,9 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsMBWrite}. */
-    public CompletableFuture<Integer> asMbWrite(int start, int size, byte[] data) {
+    public CompletableFuture<Void> asMbWrite(int start, byte[] data) {
         byte[] copy = data.clone();
-        return asJob(AsyncOp.WRITE_AREA, () -> mbWrite(start, size, copy));
+        return asJob(AsyncOp.WRITE_AREA, () -> mbWrite(start, copy));
     }
 
     /** {@code Cli_AsTMRead}. */
@@ -1897,9 +1964,9 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsTMWrite}. */
-    public CompletableFuture<Integer> asTmWrite(int start, int size, byte[] data) {
+    public CompletableFuture<Void> asTmWrite(int start, byte[] data) {
         byte[] copy = data.clone();
-        return asJob(AsyncOp.WRITE_AREA, () -> tmWrite(start, size, copy));
+        return asJob(AsyncOp.WRITE_AREA, () -> tmWrite(start, copy));
     }
 
     /** {@code Cli_AsCTRead}. */
@@ -1908,9 +1975,9 @@ public class Client implements AutoCloseable {
     }
 
     /** {@code Cli_AsCTWrite}. */
-    public CompletableFuture<Integer> asCtWrite(int start, int size, byte[] data) {
+    public CompletableFuture<Void> asCtWrite(int start, byte[] data) {
         byte[] copy = data.clone();
-        return asJob(AsyncOp.WRITE_AREA, () -> ctWrite(start, size, copy));
+        return asJob(AsyncOp.WRITE_AREA, () -> ctWrite(start, copy));
     }
 
     /** {@link #dbGet} as an asynchronous job ({@code Cli_AsDBGet}). */
@@ -1919,7 +1986,7 @@ public class Client implements AutoCloseable {
     }
 
     /** {@link #dbFill} as an asynchronous job ({@code Cli_AsDBFill}). */
-    public CompletableFuture<Integer> asDbFill(int dbNumber, int filler, int size) {
+    public CompletableFuture<Void> asDbFill(int dbNumber, int filler, int size) {
         return asJob(AsyncOp.DB_FILL, () -> dbFill(dbNumber, filler, size));
     }
 
@@ -1949,19 +2016,19 @@ public class Client implements AutoCloseable {
     }
 
     /** {@link #download} as an asynchronous job ({@code Cli_AsDownload}). */
-    public CompletableFuture<Integer> asDownload(byte[] data, int blockNum) {
+    public CompletableFuture<Void> asDownload(byte[] data, int blockNum) {
         byte[] copy = data.clone();
         return asJob(AsyncOp.DOWNLOAD, () -> download(copy, blockNum));
     }
 
     /** {@link #copyRamToRom} as an asynchronous job ({@code Cli_AsCopyRamToRom}). */
-    public CompletableFuture<Integer> asCopyRamToRom(int timeoutMs) {
-        return asJob(AsyncOp.COPY_RAM_TO_ROM, () -> copyRamToRom(timeoutMs));
+    public CompletableFuture<Void> asCopyRamToRom(Duration timeout) {
+        return asJob(AsyncOp.COPY_RAM_TO_ROM, () -> copyRamToRom(timeout));
     }
 
     /** {@link #compress} as an asynchronous job ({@code Cli_AsCompress}). */
-    public CompletableFuture<Integer> asCompress(int timeoutMs) {
-        return asJob(AsyncOp.COMPRESS, () -> compress(timeoutMs));
+    public CompletableFuture<Void> asCompress(Duration timeout) {
+        return asJob(AsyncOp.COMPRESS, () -> compress(timeout));
     }
 
 }

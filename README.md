@@ -21,9 +21,9 @@ control, clock, block lists and information, upload and download, block deletion
 session passwords, auto-reconnect, heartbeat and rate limiting. Typed values (`Util`, the `dbReadInt` family,
 `dbReadArray`), tag addresses in PLC4X and nodeS7 syntax (`Tags`, `readTag`, `writeTag`, `readTags`, CSV, JSON
 and TIA Portal XML tag tables) and DB specifications (`Db`, `Db.Row`) follow python-snap7. LOGO! (`Logo`),
-peer-to-peer BSEND/USEND (`Partner`, `PartnerFrames`), S7-200 PPI over a serial port you open (`Ppi`) and
+peer-to-peer BSEND/USEND (`Partner`), S7-200 PPI over a serial port you open (`Ppi`) and
 PROFINET DCP discovery over a raw-frame connection you supply (`Discovery`) are there too, and so is
-python-snap7's server emulator (`Server`, with the job handling in `ServerJobs`) for testing clients without a
+python-snap7's server emulator (`Server`) for testing clients without a
 PLC. Native Snap7's extras are there as well: asynchronous calls (`asDbRead` and the other `as*` methods return a
 `CompletableFuture`), `getExecTime`, offline block parsing (`Client.pgBlockInfo`), and server events, masks, area
 locks, a read/write area callback and a client limit.
@@ -57,14 +57,25 @@ try (Client client = new Client()) {
     client.connect("192.168.1.10", 0, 1);
     byte[] data = client.dbRead(1, 0, 4);
     client.dbWrite(1, 0, new byte[] {1, 2, 3, 4});
-    System.out.println(client.getCpuState());
+    int speed = client.readTag("DB1:10:INT", Integer.class);
+    System.out.println(client.getCpuState()); // RUN
+}
+```
+
+A failed call throws an `S7Exception`. When the PLC refused the request, `getErrorCode()` holds its code:
+
+```java
+try {
+    client.dbRead(99, 0, 4);
+} catch (S7Exception e) {
+    e.getErrorCode(); // OptionalInt[10], 0x0A: object does not exist
 }
 ```
 
 `s7-cli` follows the command-line contract of s7-lean ([docs/CLI.md](https://github.com/gijzelaerr/s7-lean/blob/main/docs/CLI.md)):
 
 ```console
-java -cp target/classes io.github.gijzelaerr.s7.Cli --host 192.168.1.10 --slot 1 read db 1 0 4
+java -jar target/s7-0.1.0-cli.jar --host 192.168.1.10 --slot 1 read db 1 0 4
 ```
 
 ## Testing
@@ -75,7 +86,7 @@ python integration/run.py                       # the client and s7-cli against 
 python integration/snap7_compat.py              # Linux/macOS: native Snap7's client vs the Java server, s7-cli vs Snap7's server
 git clone https://github.com/gijzelaerr/s7-lean .corpus && git -C .corpus checkout "$(cat CORPUS_PIN)"
 python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" \
-  java -cp target/classes io.github.gijzelaerr.s7.DecodeOracle
+  java -cp target/classes:target/test-classes io.github.gijzelaerr.s7.DecodeOracle
 ```
 
 `integration/snap7_compat.py` clones [Snap7](https://github.com/davenardella/snap7) at a pinned revision and builds
