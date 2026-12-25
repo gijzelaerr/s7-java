@@ -75,7 +75,7 @@ public class Client implements AutoCloseable {
     protected int port = 102;
     protected int rack;
     protected int slot;
-    protected int pduLength = 480;
+    protected int pduLength = 960;
     protected int localTsap = 0x0100;
     protected int remoteTsap = 0x0102;
     protected byte[] remoteTsapBytes;
@@ -91,8 +91,9 @@ public class Client implements AutoCloseable {
 
     private int multiReadMaxGap = 5;
     private boolean useOptimizer = true;
-    private int maxParallel = 1;
-    private boolean maxParallelSet;
+    private int maxParallel = 8;
+    /** The parallel jobs the PLC granted on connect. */
+    private int grantedParallel = 1;
     private OptimizationPlan optPlan;
 
     private boolean autoReconnect;
@@ -126,7 +127,7 @@ public class Client implements AutoCloseable {
         params.put(Parameter.SRC_REF, 256);
         params.put(Parameter.DST_REF, 0);
         params.put(Parameter.SRC_TSAP, 256);
-        params.put(Parameter.PDU_REQUEST, 480);
+        params.put(Parameter.PDU_REQUEST, pduLength);
     }
 
     // ----- configuration ----------------------------------------------------------------------------------------
@@ -206,13 +207,16 @@ public class Client implements AutoCloseable {
         return this;
     }
 
-    /** How many optimized requests may be in flight at once; connecting picks 1 to 8 by the PDU size unless this is set. */
+    /**
+     * How many read requests may be in flight at once: 8 unless set. The client asks for it on connect, and never sends
+     * more than the PLC grants (an S7-1215C and an S7-1512SP: 3). 1 sends one request at a time, as writes always
+     * go.
+     */
     public Client setMaxParallel(int requests) {
-        if (requests < 1) {
-            throw new IllegalArgumentException("At least one request must be in flight, got " + requests);
+        if (requests < 1 || requests > 0xFFFF) {
+            throw new IllegalArgumentException("1 to 65535 requests can be in flight, got " + requests);
         }
         this.maxParallel = requests;
-        this.maxParallelSet = true;
         return this;
     }
 
@@ -351,9 +355,6 @@ public class Client implements AutoCloseable {
             execTime = System.nanoTime() - start;
             LOG.info("Connected to " + address + ":" + tcpPort + " rack " + rack + " slot " + slot);
             startHeartbeat();
-            if (useOptimizer && !maxParallelSet) {
-                autoTuneParallel();
-            }
         } catch (RuntimeException e) {
             disconnect();
             if (e instanceof S7Exception) {
@@ -422,8 +423,9 @@ public class Client implements AutoCloseable {
     }
 
     private void setupCommunication() {
-        byte[] request = protocol.buildSetupCommunicationRequest(1, 1, pduLength);
+        byte[] request = protocol.buildSetupCommunicationRequest(maxParallel, maxParallel, pduLength);
         Response response = sendReceive(request, 3, null);
+        grantedParallel = 1;
         if (response.parameters != null && response.parameters.pduLength != null) {
             int negotiated = response.parameters.pduLength;
             if (negotiated < 64) {
@@ -432,18 +434,8 @@ public class Client implements AutoCloseable {
             }
             pduLength = negotiated;
             params.put(Parameter.PDU_REQUEST, pduLength);
-        }
-    }
-
-    private void autoTuneParallel() {
-        if (pduLength >= 960) {
-            maxParallel = 8;
-        } else if (pduLength >= 480) {
-            maxParallel = 4;
-        } else if (pduLength >= 240) {
-            maxParallel = 2;
-        } else {
-            maxParallel = 1;
+            grantedParallel = Math.max(1,
+                    Math.min(response.parameters.maxAmqCaller, response.parameters.maxAmqCallee));
         }
     }
 
@@ -463,6 +455,16 @@ public class Client implements AutoCloseable {
     protected void sendData(IsoTcpConnection conn, byte[] request) {
         rateLimiter.acquire();
         conn.sendData(request);
+    }
+
+    private void sendData(IsoTcpConnection conn, List<byte[]> requests) {
+        if (requests.size() == 1 || rateLimiter.isEnabled()) {
+            for (byte[] request : requests) {
+                sendData(conn, request);
+            }
+        } else {
+            conn.sendAll(requests);
+        }
     }
 
     /** Receives one PDU; a timeout ends the connection, since a late reply would answer a later request. */
@@ -748,24 +750,23 @@ public class Client implements AutoCloseable {
             WordLen w = wordLen != null ? wordLen : area.defaultWordLen();
             int maxChunk = readChunkCount(w);
             DataTypes.checkAddressRange(start, w, size);
-            if (size <= maxChunk) {
-                Response response = sendReceiveWithReconnect(
-                        () -> protocol.buildReadRequest(area, dbNumber, start, w, size), true);
-                byte[] values = protocol.extractReadData(response, w, size);
-                execTime = System.nanoTime() - t0;
-                return values;
+            int step = elementAddressStep(w);
+            List<Supplier<byte[]>> requests = new ArrayList<>();
+            for (int offset = 0; offset < size || offset == 0; offset += maxChunk) {
+                int chunkStart = start + offset * step;
+                int chunk = Math.min(size - offset, maxChunk);
+                requests.add(() -> protocol.buildReadRequest(area, dbNumber, chunkStart, w, chunk));
             }
+            List<Response> responses = readAll(requests);
             java.io.ByteArrayOutputStream result = new java.io.ByteArrayOutputStream();
-            int offset = 0;
-            int remaining = size;
-            while (remaining > 0) {
-                int chunk = Math.min(remaining, maxChunk);
-                int chunkStart = start + offset * elementAddressStep(w);
-                Response response = sendReceiveWithReconnect(
-                        () -> protocol.buildReadRequest(area, dbNumber, chunkStart, w, chunk), true);
-                result.writeBytes(protocol.extractReadData(response, w, chunk));
-                offset += chunk;
-                remaining -= chunk;
+            for (int i = 0; i < responses.size(); i++) {
+                int chunk = Math.min(size - i * maxChunk, maxChunk);
+                byte[] values = protocol.extractReadData(responses.get(i), w, chunk);
+                if (responses.size() == 1) {
+                    execTime = System.nanoTime() - t0;
+                    return values;
+                }
+                result.writeBytes(values);
             }
             execTime = System.nanoTime() - t0;
             return result.toByteArray();
@@ -1209,16 +1210,16 @@ public class Client implements AutoCloseable {
             optPlan = new OptimizationPlan(key, packets);
         }
         List<Optimizer.ReadPacket> working = Optimizer.deepCopy(packets);
-        // Build every multi-block request before reading anything, so an address that does not fit is rejected
-        // before the first request is sent (as python-snap7 does, this uses up PDU references).
+        // Build every request before reading anything, so an address that does not fit is rejected
+        // before the first request is sent.
         List<Optimizer.ReadPacket> multi = new ArrayList<>();
-        List<byte[]> prebuilt = new ArrayList<>();
         List<Optimizer.ReadPacket> single = new ArrayList<>();
         for (Optimizer.ReadPacket packet : working) {
-            if (packet.blocks.size() == 1) {
-                single.add(packet);
+            int first = packet.blocks.get(0).byteLength;
+            if (packet.blocks.size() == 1 && (first == 0 || first > readChunkCount(WordLen.BYTE))) {
+                single.add(packet); // nothing to read, or more than one reply holds
             } else {
-                prebuilt.add(protocol.buildMultiReadRequest(specs(packet)));
+                protocol.buildMultiReadRequest(specs(packet));
                 multi.add(packet);
             }
         }
@@ -1229,10 +1230,18 @@ public class Client implements AutoCloseable {
             b.buffer = readArea(area, b.dbNumber, b.startOffset, b.byteLength);
         }
         if (!multi.isEmpty()) {
-            if (maxParallel > 1 && multi.size() > 1) {
-                executePacketsParallel(multi, prebuilt);
-            } else {
-                executePacketsSequential(multi);
+            List<Supplier<byte[]>> requests = new ArrayList<>();
+            for (Optimizer.ReadPacket packet : multi) {
+                List<int[]> specs = specs(packet);
+                requests.add(() -> protocol.buildMultiReadRequest(specs));
+            }
+            List<Response> responses = readAll(requests);
+            for (int i = 0; i < multi.size(); i++) {
+                List<Optimizer.ReadBlock> blocks = multi.get(i).blocks;
+                List<byte[]> data = protocol.extractMultiReadData(responses.get(i), blocks.size());
+                for (int j = 0; j < blocks.size(); j++) {
+                    blocks.get(j).buffer = data.get(j);
+                }
             }
         }
         return Optimizer.extractResults(working, items.size());
@@ -1246,76 +1255,73 @@ public class Client implements AutoCloseable {
         return specs;
     }
 
-    private void executePacketsSequential(List<Optimizer.ReadPacket> packets) {
-        for (Optimizer.ReadPacket packet : packets) {
-            List<int[]> specs = specs(packet);
-            Response response = sendReceiveWithReconnect(() -> protocol.buildMultiReadRequest(specs), true);
-            List<byte[]> data = protocol.extractMultiReadData(response, packet.blocks.size());
-            for (int i = 0; i < packet.blocks.size(); i++) {
-                packet.blocks.get(i).buffer = data.get(i);
-            }
-        }
-    }
-
-    private void executePacketsParallel(List<Optimizer.ReadPacket> packets, List<byte[]> prebuilt) {
-        try {
-            for (int from = 0; from < packets.size(); from += maxParallel) {
-                int to = Math.min(packets.size(), from + maxParallel);
-                List<Optimizer.ReadPacket> chunk = packets.subList(from, to);
-                List<byte[]> requests = prebuilt.subList(from, to);
-                List<Response> responses = sendReceiveParallel(requests);
-                for (int i = 0; i < chunk.size(); i++) {
-                    Optimizer.ReadPacket packet = chunk.get(i);
-                    List<byte[]> data = protocol.extractMultiReadData(responses.get(i), packet.blocks.size());
-                    for (int j = 0; j < packet.blocks.size(); j++) {
-                        packet.blocks.get(j).buffer = data.get(j);
-                    }
+    /**
+     * The responses to read requests, in the order of the requests. As many are in flight at once as the PLC granted;
+     * when the connection is lost and auto-reconnect is on, they are read again one at a time.
+     */
+    private List<Response> readAll(List<Supplier<byte[]>> requests) {
+        int window = Math.min(maxParallel, grantedParallel);
+        if (window > 1 && requests.size() > 1) {
+            try {
+                return readParallel(requests, window);
+            } catch (S7ConnectionException e) {
+                if (!autoReconnect) {
+                    throw e;
                 }
+                LOG.warning("Connection lost during parallel read: " + e.getMessage());
+                doReconnect();
             }
-        } catch (S7ConnectionException e) {
-            if (!autoReconnect) {
-                throw e;
-            }
-            LOG.warning("Connection lost during parallel read: " + e.getMessage());
-            doReconnect();
-            executePacketsSequential(packets);
         }
+        List<Response> responses = new ArrayList<>();
+        for (Supplier<byte[]> request : requests) {
+            responses.add(sendReceiveWithReconnect(request, true));
+        }
+        return responses;
     }
 
-    /** Sends the requests back to back and collects their replies by PDU reference. */
-    private List<Response> sendReceiveParallel(List<byte[]> requests) {
+    /** Keeps up to {@code window} requests in flight and collects their replies by PDU reference. */
+    private List<Response> readParallel(List<Supplier<byte[]>> requests, int window) {
         lock.lock();
         try {
             IsoTcpConnection conn = getConnection();
             Map<Integer, Integer> pending = new HashMap<>();
-            for (int i = 0; i < requests.size(); i++) {
-                pending.put(Protocol.u16(requests.get(i), 4), i);
-            }
-            for (byte[] request : requests) {
-                sendData(conn, request);
-            }
             Response[] results = new Response[requests.size()];
-            int remaining = requests.size();
+            int next = 0;
+            int unexpected = 0;
+            int refusedAt = 0;
             S7ProtocolException refused = null;
-            long deadline = System.nanoTime() + conn.timeoutMs() * 1_000_000L;
-            while (remaining > 0) {
-                long wait = (deadline - System.nanoTime()) / 1_000_000L;
-                if (wait <= 0 || !conn.dataAvailable((int) wait)) {
-                    conn.fail(); // a late reply would answer a later request
-                    throw new S7TimeoutException("Timeout waiting for " + remaining + " parallel response(s)");
+            while (true) {
+                List<byte[]> burst = new ArrayList<>();
+                while (refused == null && next < results.length && pending.size() < window) {
+                    byte[] request = requests.get(next).get();
+                    pending.put(Protocol.u16(request, 4), next++);
+                    burst.add(request);
+                }
+                if (!burst.isEmpty()) {
+                    sendData(conn, burst);
+                }
+                if (pending.isEmpty()) {
+                    break;
                 }
                 byte[] pdu = receive(conn);
                 Integer index = pdu.length < 6 ? null : pending.remove(Protocol.u16(pdu, 4));
                 if (index == null) {
+                    if (++unexpected > 3) {
+                        conn.fail();
+                        throw new S7ConnectionException("The PLC keeps answering requests that were not sent");
+                    }
                     LOG.warning("Discarding an unexpected response");
                     continue;
                 }
-                remaining--;
+                unexpected = 0;
                 try {
                     results[index] = protocol.parseResponse(pdu);
                 } catch (S7ProtocolException e) {
                     // receive the other replies first, or they would answer later requests
-                    refused = refused == null ? e : refused;
+                    if (refused == null || index < refusedAt) {
+                        refused = e;
+                        refusedAt = index;
+                    }
                 }
             }
             if (refused != null) {

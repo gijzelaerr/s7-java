@@ -1,5 +1,7 @@
 package io.github.gijzelaerr.s7;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -8,6 +10,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
@@ -44,6 +47,8 @@ public final class IsoTcpConnection implements AutoCloseable {
     /** How long a disconnect waits for the peer to close, in milliseconds (at most the timeout). */
     static final int DISCONNECT_CLOSE_TIMEOUT_MS = 1000;
 
+    /** Holds the replies of several requests, so that a frame takes one read of the socket or none. */
+    private static final int RECEIVE_BUFFER = 8192;
     private static final int MAX_REASSEMBLED = 1 << 20;
 
     private final String host;
@@ -253,7 +258,7 @@ public final class IsoTcpConnection implements AutoCloseable {
             throw new S7ConnectionException("TCP connection failed: " + e.getMessage(), e);
         }
         socket.setSoTimeout(timeoutMs);
-        in = socket.getInputStream();
+        in = new BufferedInputStream(socket.getInputStream(), RECEIVE_BUFFER);
         out = socket.getOutputStream();
     }
 
@@ -326,10 +331,22 @@ public final class IsoTcpConnection implements AutoCloseable {
 
     /** Sends one S7 PDU in a COTP data TPDU. */
     public void sendData(byte[] data) {
+        send(buildTpkt(buildCotpDt(data)));
+    }
+
+    /** Sends several S7 PDUs, each in a COTP data TPDU of its own, with one write. */
+    void sendAll(List<byte[]> pdus) {
+        ByteArrayOutputStream frames = new ByteArrayOutputStream();
+        for (byte[] pdu : pdus) {
+            frames.writeBytes(buildTpkt(buildCotpDt(pdu)));
+        }
+        send(frames.toByteArray());
+    }
+
+    private void send(byte[] frame) {
         if (!connected || socket == null) {
             throw new S7ConnectionException("Not connected");
         }
-        byte[] frame = buildTpkt(buildCotpDt(data));
         try {
             synchronized (this) {
                 out.write(frame);
@@ -397,21 +414,18 @@ public final class IsoTcpConnection implements AutoCloseable {
         if (!connected || socket == null) {
             return false;
         }
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
         try {
-            while (true) {
-                if (in.available() > 0) {
-                    return true;
-                }
-                if (System.nanoTime() >= deadline) {
-                    return false;
-                }
-                Thread.sleep(1);
+            if (in.available() > 0 || timeoutMs <= 0) {
+                return in.available() > 0;
             }
+            socket.setSoTimeout(timeoutMs);
+            in.mark(1);
+            if (in.read() < 0) {
+                return false;
+            }
+            in.reset();
+            return true;
         } catch (IOException e) {
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
             return false;
         }
     }
