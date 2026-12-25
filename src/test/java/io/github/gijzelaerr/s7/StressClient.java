@@ -1,5 +1,6 @@
 package io.github.gijzelaerr.s7;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -93,11 +94,11 @@ public final class StressClient {
         boolean recovered = false;
         List<String> unexpected = new ArrayList<>();
         Client client = new Client();
-        client.setParam(Parameter.RECV_TIMEOUT, 500);
+        client.setReceiveTimeout(Duration.ofMillis(500));
         while (System.nanoTime() < end) {
             long began = System.nanoTime();
             try {
-                if (!client.getConnected()) {
+                if (!client.isConnected()) {
                     connects++;
                     client.connect(args[0], 0, 1, Integer.parseInt(args[1]));
                 } else {

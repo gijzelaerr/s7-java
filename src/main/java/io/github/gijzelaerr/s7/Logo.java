@@ -166,9 +166,9 @@ public class Logo extends Client {
     }
 
     /** Writes a VM address. A bit is read first so that the other bits of its byte keep their values. */
-    public int write(String vmAddress, long value) {
+    public void write(String vmAddress, long value) {
         VmAddress a = VmAddress.parse(vmAddress);
         int current = a.kind() == Kind.BIT ? readArea(Area.DB, 1, a.dbOffset(), 1)[0] & 0xFF : 0;
-        return writeArea(Area.DB, 1, a.dbOffset(), a.encode(value, current));
+        writeArea(Area.DB, 1, a.dbOffset(), a.encode(value, current));
     }
 }

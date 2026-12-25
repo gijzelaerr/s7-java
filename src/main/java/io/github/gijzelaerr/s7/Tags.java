@@ -824,4 +824,13 @@ public final class Tags {
             return rows;
         }
     }
+
+    /** {@code value} as a {@code type}. */
+    static <T> T typed(String what, Object value, Class<T> type) {
+        if (!type.isInstance(value)) {
+            throw new IllegalArgumentException(what + " is a " + value.getClass().getSimpleName() + ", not a "
+                    + type.getSimpleName());
+        }
+        return type.cast(value);
+    }
 }

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -158,7 +159,7 @@ class Snap7FeaturesTest {
         srv.setMaxClients(1);
         assertThrows(S7Exception.class, () -> {
             try (Client second = new Client()) {
-                second.setParam(Parameter.RECV_TIMEOUT, 1000);
+                second.setReceiveTimeout(Duration.ofMillis(1000));
                 second.connect("127.0.0.1", 0, 2, port);
             }
         });
@@ -194,7 +195,7 @@ class Snap7FeaturesTest {
                 assertTrue(c.checkAsCompletion());
                 c.asDbWrite(1, 10, new byte[] {1, 2, 3, 4}).get(5, TimeUnit.SECONDS);
                 CompletableFuture<byte[]> job = c.asDbRead(1, 10, 4);
-                c.waitAsCompletion(5000);
+                c.waitAsCompletion(Duration.ofSeconds(5));
                 assertTrue(c.checkAsCompletion());
                 assertArrayEquals(new byte[] {1, 2, 3, 4}, job.get());
                 ExecutionException failed = assertThrows(ExecutionException.class,
@@ -209,7 +210,7 @@ class Snap7FeaturesTest {
                 assertFalse(srv.lockArea(Area.DB, 7));
                 assertTrue(srv.lockArea(Area.DB, 1));
                 job = c.asDbRead(1, 10, 4);
-                assertThrows(S7TimeoutException.class, () -> c.waitAsCompletion(150));
+                assertThrows(S7TimeoutException.class, () -> c.waitAsCompletion(Duration.ofMillis(150)));
                 assertFalse(c.checkAsCompletion());
                 assertThrows(IllegalStateException.class, () -> c.asDbRead(1, 0, 1));
                 CompletableFuture<byte[]> pending = job;
@@ -218,7 +219,7 @@ class Snap7FeaturesTest {
                 assertTrue(srv.unlockArea(Area.DB, 1));
                 assertFalse(srv.unlockArea(Area.DB, 1));
                 assertArrayEquals(new byte[] {7, 7, 7, 7}, job.get(5, TimeUnit.SECONDS));
-                assertTrue(c.getExecTime() >= 100, "exec time " + c.getExecTime());
+                assertTrue(c.getExecTime().toMillis() >= 100, "exec time " + c.getExecTime());
 
                 // the other jobs
                 assertEquals(64, c.asDbGet(1, 0).get(5, TimeUnit.SECONDS).length);
@@ -226,10 +227,10 @@ class Snap7FeaturesTest {
                 BlockInfo info = Client.pgBlockInfo(c.asFullUpload(Block.DB, 1).get(5, TimeUnit.SECONDS));
                 assertEquals(List.of(1, 64), List.of(info.blkNumber(), info.mc7Size()));
                 assertTrue(c.asReadSzlList().get(5, TimeUnit.SECONDS).length > 0);
-                c.asMbWrite(4, 2, new byte[] {9, 8}).get(5, TimeUnit.SECONDS);
+                c.asMbWrite(4, new byte[] {9, 8}).get(5, TimeUnit.SECONDS);
                 assertArrayEquals(new byte[] {9, 8}, c.asMbRead(4, 2).get(5, TimeUnit.SECONDS));
-                c.asCompress(1000).get(5, TimeUnit.SECONDS);
-                c.asCopyRamToRom(1000).get(5, TimeUnit.SECONDS);
+                c.asCompress(Duration.ofSeconds(1)).get(5, TimeUnit.SECONDS);
+                c.asCopyRamToRom(Duration.ofSeconds(1)).get(5, TimeUnit.SECONDS);
             }
         }
     }

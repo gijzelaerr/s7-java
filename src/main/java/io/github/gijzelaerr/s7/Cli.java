@@ -13,7 +13,7 @@ import java.util.Locale;
  * {@code s7-cli}: the command-line tool of s7-lean's command-line contract ({@code docs/CLI.md} in
  * gijzelaerr/s7-lean), so one harness can drive every port against the python-snap7 emulator.
  */
-public final class Cli {
+final class Cli {
 
     private static final String USAGE = String.join("\n",
             "usage: s7-cli --host HOST [--port N] [--rack N] [--slot N] [--timeout-ms N]",
@@ -407,9 +407,12 @@ public final class Cli {
                 return info(client, out, err, host, rack, slot, port, timeoutMs);
             }
             case "state" -> {
-                String state = client.getCpuState();
-                out.println("CpuState." + (Szl.RUN.equals(state) ? "running" : Szl.STOP.equals(state) ? "stopped"
-                        : "unknown"));
+                CpuState state = client.getCpuState();
+                out.println("CpuState." + switch (state) {
+                    case RUN -> "running";
+                    case STOP -> "stopped";
+                    case UNKNOWN -> "unknown";
+                });
                 return 0;
             }
             case "clock" -> {
@@ -490,7 +493,7 @@ public final class Cli {
             } catch (RuntimeException e) {
                 err.println("error: " + labels[i] + ": " + message(e));
                 refused.add(labels[i]);
-                if (!current.getConnected()) {
+                if (!current.isConnected()) {
                     if (current != client) {
                         current.disconnect();
                     }

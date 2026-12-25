@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Breaking: operations without a result return `void` (`CompletableFuture<Void>` for the `as*` calls) instead of an
+  `int` that was always 0.
+- Breaking: `readTag`, `dbReadArray` and the new `Db.Row.get(key, type)` take the Java type you expect
+  (`client.readTag("DB1:10:INT", Integer.class)`) and refuse a value of another type; `readTagArray` reads an array
+  tag. `readTags` takes a `List<Tag>`; `Tags.parseTag` makes a tag of an address.
+- Breaking: `getCpuState` and `Szl.cpuState` return the enum `CpuState` instead of a string, and the server's
+  `getCpuState` and `setCpuState` take it instead of a number.
+- Breaking: timeouts, delays and durations are `java.time.Duration`: `setAutoReconnect`, `setHeartbeatInterval`,
+  `connectRouted`, `waitAsCompletion`, `getExecTime`, `OperationListener`, `Partner`, `Discovery` and
+  `Server.setIdleTimeout`. `setConnectTimeout` (5 seconds before) and `setReceiveTimeout` are new. `compress` and
+  `copyRamToRom` now wait for the timeout they are given; before, they ignored it.
+- Breaking: `mbWrite`, `ebWrite`, `tmWrite` and `ctWrite` have no `size` argument: they write all the data. `mbWrite`
+  and `ebWrite` cut longer data off without an error before.
+- Breaking: classes name their getters `getX()` or `isX()`; records and enums keep `x()`. `Client`: `isConnected`,
+  `isUseOptimizer`, `getMaxParallel`, `getHost`; `Partner` and `Ppi.Client`: `getPduLength`; `RateLimiter`:
+  `isEnabled`, `getRate`; `Db`: `getDbNumber`, `getData`.
+- Breaking: `S7Exception.errorCode()` is now `getErrorCode()`, an `OptionalInt`, and every refusal by the PLC sets it;
+  before, a refused item (such as a missing DB) had no code.
+- Breaking: s7-cli is no longer in the library's jar but in `s7-<version>-cli.jar` (classifier `cli`), which runs with
+  `java -jar`. The conformance oracle moved to the tests. `ServerJobs`, `PartnerFrames` and the connection handling of
+  `IsoTcpConnection` are internal; `PartnerFrames.Received` is now `Partner.Received`.
+- `setMaxParallel` is kept when the client connects; before, connecting replaced it.
 - The client's timeout bounds a whole reply. Before, every byte or fragment that arrived restarted it, so a PLC that
   trickled its reply could hold a call for minutes.
 - A connection that fails closes its socket at once; before, it stayed open until the garbage collector ran.

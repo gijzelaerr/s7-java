@@ -56,17 +56,18 @@ public final class RateLimiter {
     }
 
     /** Whether limiting is active. */
-    public boolean enabled() {
+    public boolean isEnabled() {
         return rate > 0;
     }
 
-    public double rate() {
+    /** The most requests per second; 0 without a limit. */
+    public double getRate() {
         return rate;
     }
 
     /** Reserves one request and returns the delay it must wait, in seconds. */
     synchronized double reserve() {
-        if (!enabled()) {
+        if (!isEnabled()) {
             return 0;
         }
         double now = now();

@@ -8,6 +8,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.List;
 
 /**
@@ -16,13 +17,23 @@ import java.util.List;
  * receive. A partner's methods take turns: a send waits for its acknowledgements.
  *
  * <pre>{@code
- * try (Partner p = Partner.connect("192.168.0.20", 102, 0x0100, 0x0102, 480, 3000)) {
+ * try (Partner p = Partner.connect("192.168.0.20", 102, 0x0100, 0x0102, 480, Duration.ofSeconds(3))) {
  *     p.bSend(7, data);
- *     PartnerFrames.Received r = p.receive(5000);
+ *     Partner.Received r = p.receive(Duration.ofSeconds(5));
  * }
  * }</pre>
  */
 public final class Partner implements AutoCloseable {
+
+    /**
+     * What a partner received: a BSEND block (one item) or a USEND frame.
+     *
+     * @param rid   the R-ID
+     * @param usend whether it came in a USEND frame
+     * @param items the block, or the USEND data blocks
+     */
+    public record Received(long rid, boolean usend, List<byte[]> items) {
+    }
 
     private final Socket socket;
     private final InputStream in;
@@ -53,10 +64,12 @@ public final class Partner implements AutoCloseable {
      * @param localTsap  this end's TSAP
      * @param remoteTsap the partner's TSAP
      * @param pduLength  the PDU length to ask for (480)
-     * @param timeoutMs  the connect and receive timeout
+     * @param timeout    the connect and receive timeout
      * @return the connected partner
      */
-    public static Partner connect(String host, int port, int localTsap, int remoteTsap, int pduLength, int timeoutMs) {
+    public static Partner connect(String host, int port, int localTsap, int remoteTsap, int pduLength,
+            Duration timeout) {
+        int timeoutMs = Timeouts.millis(timeout);
         Socket s = new Socket();
         try {
             s.connect(new InetSocketAddress(host, port), timeoutMs);
@@ -90,7 +103,8 @@ public final class Partner implements AutoCloseable {
      * Accepts one active partner on {@code server} as the passive end: it confirms the partner's COTP connection
      * request and answers its communication setup, offering at most {@code pduLength}.
      */
-    public static Partner accept(ServerSocket server, int pduLength, int timeoutMs) {
+    public static Partner accept(ServerSocket server, int pduLength, Duration timeout) {
+        int timeoutMs = Timeouts.millis(timeout);
         Socket s;
         try {
             server.setSoTimeout(timeoutMs);
@@ -132,7 +146,7 @@ public final class Partner implements AutoCloseable {
     }
 
     /** The negotiated PDU length. */
-    public int pduLength() {
+    public int getPduLength() {
         return pdu;
     }
 
@@ -187,13 +201,14 @@ public final class Partner implements AutoCloseable {
     }
 
     /**
-     * Waits up to {@code timeoutMs} (0: the connection's timeout) for the next BSEND block or USEND frame,
-     * acknowledging every BSEND data unit. A timeout before anything arrived leaves the connection usable.
+     * Waits up to {@code timeout} for the next BSEND block or USEND frame, acknowledging every BSEND data unit. A
+     * timeout before anything arrived leaves the connection usable.
      */
-    public synchronized PartnerFrames.Received receive(int timeoutMs) {
+    public synchronized Received receive(Duration timeout) {
+        int timeoutMs = Timeouts.millis(timeout);
         receiver.reset();
         try {
-            socket.setSoTimeout(timeoutMs > 0 ? timeoutMs : this.timeoutMs);
+            socket.setSoTimeout(timeoutMs);
             while (true) {
                 byte[] frame;
                 try {

@@ -42,7 +42,7 @@ public final class IsoTcpConnection implements AutoCloseable {
     /** Width of the padded target address in a routed called TSAP. */
     public static final int ROUTING_ADDRESS_FIELD = 16;
     /** How long a disconnect waits for the peer to close, in milliseconds (at most the timeout). */
-    public static final int DISCONNECT_CLOSE_TIMEOUT_MS = 1000;
+    static final int DISCONNECT_CLOSE_TIMEOUT_MS = 1000;
 
     private static final int MAX_REASSEMBLED = 1 << 20;
 
@@ -68,16 +68,16 @@ public final class IsoTcpConnection implements AutoCloseable {
     private int routingTsap;
 
     /** A connection with a two-byte called TSAP. */
-    public IsoTcpConnection(String host, int port, int localTsap, int remoteTsap) {
+    IsoTcpConnection(String host, int port, int localTsap, int remoteTsap) {
         this(host, port, localTsap, remoteTsap, null, TPDU_1024);
     }
 
     /** A connection with a variable-length called TSAP such as {@code SIMATIC-ROOT-HMI}. */
-    public IsoTcpConnection(String host, int port, int localTsap, byte[] remoteTsap) {
+    IsoTcpConnection(String host, int port, int localTsap, byte[] remoteTsap) {
         this(host, port, localTsap, 0, remoteTsap.clone(), TPDU_1024);
     }
 
-    public IsoTcpConnection(String host, int port, int localTsap, int remoteTsap, byte[] remoteTsapBytes,
+    IsoTcpConnection(String host, int port, int localTsap, int remoteTsap, byte[] remoteTsapBytes,
             int tpduSize) {
         this.host = host;
         this.port = port;
@@ -87,21 +87,21 @@ public final class IsoTcpConnection implements AutoCloseable {
         this.tpduSize = tpduSize;
     }
 
-    public String host() {
+    public String getHost() {
         return host;
     }
 
-    public int port() {
+    public int getPort() {
         return port;
     }
 
     /** The PDU size the COTP confirmation negotiated (240 when it named none). */
-    public int pduSize() {
+    public int getPduSize() {
         return pduSize;
     }
 
     /** The peer's reference from its connection confirmation. */
-    public int dstRef() {
+    public int getDstRef() {
         return dstRef;
     }
 
@@ -125,12 +125,12 @@ public final class IsoTcpConnection implements AutoCloseable {
         }
     }
 
-    public int timeoutMs() {
+    int timeoutMs() {
         return timeoutMs;
     }
 
     /** How long a receive waits for data from now on, in milliseconds. */
-    public void setReceiveTimeout(int timeoutMs) {
+    void setReceiveTimeout(int timeoutMs) {
         this.timeoutMs = timeoutMs;
         if (socket != null) {
             try {
@@ -224,7 +224,7 @@ public final class IsoTcpConnection implements AutoCloseable {
     // ----- lifecycle --------------------------------------------------------------------------------------------
 
     /** Opens the TCP connection and runs the COTP handshake. */
-    public void connect(int timeoutMs) {
+    void connect(int timeoutMs) {
         this.timeoutMs = timeoutMs;
         try {
             tcpConnect();
@@ -393,7 +393,7 @@ public final class IsoTcpConnection implements AutoCloseable {
     }
 
     /** Whether data can be read without blocking, waiting at most {@code timeoutMs}. */
-    public boolean dataAvailable(int timeoutMs) {
+    boolean dataAvailable(int timeoutMs) {
         if (!connected || socket == null) {
             return false;
         }

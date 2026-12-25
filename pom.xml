@@ -170,6 +170,32 @@
             </manifestEntries>
           </archive>
         </configuration>
+        <executions>
+          <execution>
+            <id>default-jar</id>
+            <configuration>
+              <excludes>
+                <exclude>io/github/gijzelaerr/s7/Cli.class</exclude>
+                <exclude>io/github/gijzelaerr/s7/Cli$*.class</exclude>
+              </excludes>
+            </configuration>
+          </execution>
+          <!-- s7-<version>-cli.jar: the library with s7-cli, for java -jar -->
+          <execution>
+            <id>cli-jar</id>
+            <goals>
+              <goal>jar</goal>
+            </goals>
+            <configuration>
+              <classifier>cli</classifier>
+              <archive>
+                <manifest>
+                  <mainClass>io.github.gijzelaerr.s7.Cli</mainClass>
+                </manifest>
+              </archive>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

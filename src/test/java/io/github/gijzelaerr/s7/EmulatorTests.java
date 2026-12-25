@@ -39,7 +39,7 @@ abstract class EmulatorTests {
 
     @Test
     void negotiatesAPdu() {
-        assertTrue(client.getConnected());
+        assertTrue(client.isConnected());
         assertTrue(client.getPduLength() >= 240, "PDU length " + client.getPduLength());
     }
 
@@ -52,14 +52,21 @@ abstract class EmulatorTests {
 
     @Test
     void readsAndWritesTypedTags() {
-        assertEquals(0, client.writeTag("DB2:30000:INT", -1234));
-        assertEquals(-1234, client.readTag("DB2:30000:INT"));
+        client.writeTag("DB2:30000:INT", -1234);
+        assertEquals(-1234, client.readTag("DB2:30000:INT", Integer.class));
         client.writeTag("DB2.DBX30002.5:BOOL", true);
-        assertEquals(true, client.readTag("DB2.DBX30002.5:BOOL"));
+        assertEquals(true, client.readTag("DB2.DBX30002.5:BOOL", Boolean.class));
         assertEquals(32, client.dbRead(2, 30002, 1)[0]);
+        assertThrows(IllegalArgumentException.class, () -> client.readTag("DB2:30000:INT", String.class));
+        assertEquals((Object) (-1234), client.readTag("DB2:30000:INT", Object.class));
+        client.dbWriteArray(2, 30010, List.of(1, -2, 3), ">h");
+        assertEquals(List.of(1, -2, 3), client.dbReadArray(2, 30010, 3, ">h", Integer.class));
+        assertEquals(List.of(1, -2, 3), client.readTagArray("DB2:30010:INT[3]", Integer.class));
+        assertThrows(IllegalArgumentException.class, () -> client.readTagArray("DB2:30010:INT", Integer.class));
         client.dbWriteReal(2, 30004, 1.5f);
         assertEquals(1.5f, client.dbReadReal(2, 30004));
-        java.util.List<Object> values = client.readTags(java.util.List.of("DB2:30000:INT", "DB2:30004:REAL"));
+        java.util.List<Object> values = client.readTags(java.util.List.of(
+                Tags.parseTag("DB2:30000:INT"), Tags.parseTag("DB2:30004:REAL")));
         assertEquals(java.util.List.of(-1234, 1.5f), values);
     }
 
@@ -95,15 +102,15 @@ abstract class EmulatorTests {
 
     @Test
     void readsAndWritesEveryArea() {
-        client.mbWrite(4, 3, new byte[] {9, 8, 7});
+        client.mbWrite(4, new byte[] {9, 8, 7});
         assertArrayEquals(new byte[] {9, 8, 7}, client.mbRead(4, 3));
-        client.ebWrite(4, 2, new byte[] {1, 2});
+        client.ebWrite(4, new byte[] {1, 2});
         assertArrayEquals(new byte[] {1, 2}, client.ebRead(4, 2));
         client.abWrite(4, new byte[] {3, 4});
         assertArrayEquals(new byte[] {3, 4}, client.abRead(4, 2));
-        client.tmWrite(4, 2, new byte[] {0, 5, 0, 6});
+        client.tmWrite(4, new byte[] {0, 5, 0, 6});
         assertArrayEquals(new byte[] {0, 5, 0, 6}, client.tmRead(4, 2));
-        client.ctWrite(4, 1, new byte[] {0x12, 0x34});
+        client.ctWrite(4, new byte[] {0x12, 0x34});
         assertArrayEquals(new byte[] {0x12, 0x34}, client.ctRead(4, 1));
     }
 
@@ -136,7 +143,11 @@ abstract class EmulatorTests {
 
     @Test
     void refusesAnUnknownDataBlockAndKeepsTheConnection() {
-        assertThrows(S7Exception.class, () -> client.dbRead(999, 0, 4));
+        S7Exception refused = assertThrows(S7Exception.class, () -> client.dbRead(999, 0, 4));
+        assertEquals(0x0A, refused.getErrorCode().orElseThrow());
+        refused = assertThrows(S7Exception.class, () -> client.dbWrite(999, 0, new byte[4]));
+        assertTrue(refused.getErrorCode().isPresent(), refused::toString);
+        assertTrue(new S7Exception("no reply").getErrorCode().isEmpty());
         assertArrayEquals(new byte[] {0}, client.dbRead(1, 0, 1));
     }
 
@@ -155,13 +166,13 @@ abstract class EmulatorTests {
         assertNotNull(client.getOrderCode());
         // Like an S7-1200/1500, the emulator refuses SZL 0x0025 (process image partitions); the connection stays usable.
         assertThrows(S7ProtocolException.class, client::readProcessImagePartitions);
-        assertTrue(client.getConnected());
+        assertTrue(client.isConnected());
     }
 
     @Test
     void readsAndSetsTheClock() {
         assertNotNull(client.getPlcDateTime());
-        assertEquals(0, client.setPlcDateTime(LocalDateTime.of(2024, 2, 29, 13, 14, 15, 160_000_000)));
+        client.setPlcDateTime(LocalDateTime.of(2024, 2, 29, 13, 14, 15, 160_000_000));
     }
 
     @Test
@@ -182,22 +193,22 @@ abstract class EmulatorTests {
         assertArrayEquals(java.util.Arrays.copyOfRange(full, 36, 36 + 2048), code);
         // The uploaded block downloads back into a DB of its MC7 size: only the MC7 code is stored.
         byte[] before = client.dbRead(2, 2048, 8);
-        assertEquals(0, client.download(full, 2));
+        client.download(full, 2);
         assertArrayEquals(java.util.Arrays.copyOf(code, 16), client.dbRead(2, 0, 16));
         assertArrayEquals(before, client.dbRead(2, 2048, 8));
         byte[] block = new byte[100];
         for (int i = 0; i < block.length; i++) {
             block[i] = (byte) (200 - i);
         }
-        assertEquals(0, client.download(block, 3));
+        client.download(block, 3);
         assertArrayEquals(java.util.Arrays.copyOf(block, 10), client.dbRead(3, 0, 10));
     }
 
     @Test
     void controlsTheCpu() {
         client.plcStop();
-        assertEquals(Szl.STOP, client.getCpuState());
+        assertEquals(CpuState.STOP, client.getCpuState());
         client.plcHotStart();
-        assertEquals(Szl.RUN, client.getCpuState());
+        assertEquals(CpuState.RUN, client.getCpuState());
     }
 }

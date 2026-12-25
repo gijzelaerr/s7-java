@@ -9,7 +9,7 @@ import java.util.List;
  * Partner (peer-to-peer) frames: BSEND/BRCV data units and their acknowledgements, and USEND frames, as
  * python-snap7's {@code snap7.partner} builds them, read strictly as s7-lean's Partner model reads them.
  */
-public final class PartnerFrames {
+final class PartnerFrames {
 
     private PartnerFrames() {
     }
@@ -49,16 +49,6 @@ public final class PartnerFrames {
      * @param items  the data blocks
      */
     public record UsendFrame(int pduRef, long rid, List<byte[]> items) {
-    }
-
-    /**
-     * What a partner received: a BSEND block (one item) or a USEND frame.
-     *
-     * @param rid   the R-ID
-     * @param usend whether it came in a USEND frame
-     * @param items the block, or the USEND data blocks
-     */
-    public record Received(long rid, boolean usend, List<byte[]> items) {
     }
 
     private static byte[] be16(int v) {
@@ -290,7 +280,7 @@ public final class PartnerFrames {
         }
 
         /** The outcome of one frame: the sequence to acknowledge with (-1: none) and the finished block or frame. */
-        record Step(int ackSequence, Received done) {
+        record Step(int ackSequence, Partner.Received done) {
         }
 
         Step step(byte[] frame) {
@@ -307,7 +297,7 @@ public final class PartnerFrames {
                 if (fragmented) {
                     throw new S7ProtocolException("Received u_send data during a fragmented `bsend` reception");
                 }
-                return new Step(-1, new Received(f.rid(), true, f.items()));
+                return new Step(-1, new Partner.Received(f.rid(), true, f.items()));
             }
             int seq = u.sequence();
             if (u.sequence() == 0) {
@@ -330,7 +320,7 @@ public final class PartnerFrames {
                     throw new S7ProtocolException("Received b_send data too long (>announced length)");
                 }
                 acc = reassembled;
-                return new Step(seq, new Received(u.rid(), false, List.of(received)));
+                return new Step(seq, new Partner.Received(u.rid(), false, List.of(received)));
             }
             acc = concat(acc, u.payload());
             fragmented = true;
@@ -351,7 +341,7 @@ public final class PartnerFrames {
      * @param acks     the acknowledgements
      * @param counter  the final counter
      */
-    public record Trace(Received received, List<Ack> acks, int counter) {
+    public record Trace(Partner.Received received, List<Ack> acks, int counter) {
     }
 
     /**

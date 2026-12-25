@@ -429,7 +429,7 @@ public final class Ppi {
         }
 
         /** The negotiated PDU length. */
-        public int pduLength() {
+        public int getPduLength() {
             return pdu;
         }
 

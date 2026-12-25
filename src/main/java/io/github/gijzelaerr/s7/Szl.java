@@ -117,21 +117,16 @@ public record Szl(int lengthDr, int nDr, byte[] data) {
                 textField(d, 108, 134), textField(d, 40, 64));
     }
 
-    /** CPU state strings. */
-    public static final String RUN = "S7CpuStatusRun";
-    public static final String STOP = "S7CpuStatusStop";
-    public static final String UNKNOWN = "S7CpuStatusUnknown";
-
     /** {@code parse_cpu_state_szl}: the CPU state of an SZL 0x0424 payload. */
-    public static String cpuState(byte[] d) {
+    public static CpuState cpuState(byte[] d) {
         if (d.length < 8) {
             throw new S7ProtocolException("SZL 0x0424 reply too short for an operating mode: " + d.length + " bytes");
         }
         int mode = d[7] & 0xFF;
         if (mode == 0) {
-            return UNKNOWN;
+            return CpuState.UNKNOWN;
         }
-        return (mode & 0x0F) == 0x08 ? RUN : STOP;
+        return (mode & 0x0F) == 0x08 ? CpuState.RUN : CpuState.STOP;
     }
 
     /** {@code parse_cp_info_szl}. */
