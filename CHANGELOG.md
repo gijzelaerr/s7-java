@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reading is up to 3 times as fast on an S7-1200 or S7-1500, for reads that take several requests: long reads now also
+  send several requests at once, up to the number the PLC grants (an S7-1215C and an S7-1512SP: 3) and at most
+  `setMaxParallel` (8). Before, only multi-variable reads did, by a number guessed from the PDU length, and they lost a
+  millisecond waiting for the replies. The client asks for a PDU length of 960 instead of 480, which halves the
+  requests of a long read or write on an S7-1500. Writes still go one at a time.
 - Breaking: operations without a result return `void` (`CompletableFuture<Void>` for the `as*` calls) instead of an
   `int` that was always 0.
 - Breaking: `readTag`, `dbReadArray` and the new `Db.Row.get(key, type)` take the Java type you expect

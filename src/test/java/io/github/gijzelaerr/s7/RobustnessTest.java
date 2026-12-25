@@ -53,11 +53,16 @@ class RobustnessTest {
 
     /** Answers the connection request and the setup communication; returns the connection request. */
     private static byte[] handshake(Socket s) throws IOException {
+        return handshake(s, 1);
+    }
+
+    /** As {@link #handshake(Socket)}, by a PLC that takes {@code parallel} requests at once. */
+    private static byte[] handshake(Socket s, int parallel) throws IOException {
         byte[] cr = readFrame(s);
         s.getOutputStream().write(IsoTcpConnection.buildTpkt(new byte[] {6, (byte) 0xD0, 0, 1, 0, 1, 0}));
         byte[] setup = readFrame(s);
-        sendTpdu(s, true, new byte[] {0x32, 3, 0, 0, setup[7], setup[8], 0, 8, 0, 0, 0, 0, (byte) 0xF0, 0, 0, 1, 0, 1, 0,
-            (byte) 240});
+        sendTpdu(s, true, new byte[] {0x32, 3, 0, 0, setup[7], setup[8], 0, 8, 0, 0, 0, 0, (byte) 0xF0, 0, 0,
+            (byte) parallel, 0, (byte) parallel, 0, (byte) 240});
         return cr;
     }
 
@@ -117,7 +122,7 @@ class RobustnessTest {
         try (ServerSocket server = listen(); Client client = new Client()) {
             plc(server, ss -> {
                 try (Socket s = ss.accept()) {
-                    handshake(s);
+                    handshake(s, 2);
                     byte[][] requests = {readFrame(s), readFrame(s)};
                     for (byte[] r : requests) {
                         sendTpdu(s, true, new byte[] {0x32, 3, 0, 0, r[7], r[8], 0, 0, 0, 0, (byte) 0x81, 4});
@@ -136,6 +141,41 @@ class RobustnessTest {
             IsoTcpConnection conn = client.getConnection();
             assertFalse(conn.dataAvailable(100), "a reply is left behind");
             assertArrayEquals(new byte[] {9}, client.dbRead(1, 0, 1));
+        }
+    }
+
+    /** Four requests at once, as the PLC granted, each batch answered backwards. */
+    @Test
+    void readsInParallelAndPutsTheRepliesInOrder() throws Exception {
+        int chunk = 240 - 18;
+        try (ServerSocket server = listen(); Client client = new Client()) {
+            CompletableFuture<Void> plc = plc(server, ss -> {
+                try (Socket s = ss.accept()) {
+                    handshake(s, 4);
+                    for (int batch = 0; batch < 2; batch++) {
+                        byte[][] requests = {readFrame(s), readFrame(s), readFrame(s), readFrame(s)};
+                        assertEquals(0, s.getInputStream().available(), "more than four requests at once");
+                        for (int i = 3; i >= 0; i--) {
+                            byte[] r = requests[i];
+                            int count = Protocol.u16(r, 19);
+                            int start = Protocol.u16(r, 25) >> 3 | (r[24] & 0xFF) << 13;
+                            byte[] data = new byte[count];
+                            java.util.Arrays.fill(data, (byte) (start / chunk + 1));
+                            sendTpdu(s, true, Protocol.concat(new byte[] {0x32, 3, 0, 0, r[7], r[8], 0, 2,
+                                (byte) (count + 4 >> 8), (byte) (count + 4), 0, 0, 4, 1, (byte) 0xFF, 4,
+                                (byte) (count * 8 >> 8), (byte) (count * 8)}, data));
+                        }
+                    }
+                    s.getInputStream().read();
+                }
+            });
+            client.connect("127.0.0.1", 0, 1, server.getLocalPort());
+            byte[] data = client.dbRead(1, 0, 8 * chunk);
+            for (int i = 0; i < data.length; i++) {
+                assertEquals(i / chunk + 1, data[i], "byte " + i);
+            }
+            client.disconnect();
+            plc.get(10, TimeUnit.SECONDS);
         }
     }
 
