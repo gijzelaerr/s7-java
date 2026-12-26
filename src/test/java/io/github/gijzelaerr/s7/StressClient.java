@@ -120,7 +120,8 @@ public final class StressClient {
                 recovered = false;
                 System.err.println(e);
                 if (!(e instanceof S7Exception)) {
-                    unexpected.add(e + " at " + e.getStackTrace()[0]);
+                    StackTraceElement[] trace = e.getStackTrace(); // empty when the JVM leaves it out
+                    unexpected.add(e + (trace.length == 0 ? "" : " at " + trace[0]));
                 }
                 Thread.sleep(10);
             }
