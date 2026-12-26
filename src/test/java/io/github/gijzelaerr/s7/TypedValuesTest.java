@@ -75,6 +75,9 @@ class TypedValuesTest {
         assertEquals(3, array.count());
         assertEquals(6, array.size());
         assertEquals("DB2.DBX4.3:BOOL", Tags.parseTag("DB2.DBX4.3:BOOL").toString());
+        for (String address : new String[] {"DB1.DBX9.4:BOOL[6]", "M9.4:BOOL[6]", "I0.0:BOOL[16]"}) {
+            assertEquals(address, Tags.parseTag(address).toString());
+        }
 
         assertThrows(IllegalArgumentException.class, () -> Tags.parseTag("M10.2"));
     }

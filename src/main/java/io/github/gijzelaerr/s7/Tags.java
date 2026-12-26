@@ -320,13 +320,13 @@ public final class Tags {
         }
         if (tag.area() == Area.DB) {
             if (dtUpper.equals("BOOL")) {
-                return "DB" + tag.dbNumber() + ".DBX" + tag.byteOffset() + "." + tag.bit() + ":BOOL";
+                return "DB" + tag.dbNumber() + ".DBX" + tag.byteOffset() + "." + tag.bit() + ":" + upper(dtPart);
             }
             return "DB" + tag.dbNumber() + ":" + tag.byteOffset() + ":" + dtPart;
         }
         String prefix = AREA_PREFIX.getOrDefault(tag.area(), "?");
         if (dtUpper.equals("BOOL")) {
-            return prefix + tag.byteOffset() + "." + tag.bit() + ":BOOL";
+            return prefix + tag.byteOffset() + "." + tag.bit() + ":" + upper(dtPart);
         }
         return prefix + tag.byteOffset() + ":" + dtPart;
     }
