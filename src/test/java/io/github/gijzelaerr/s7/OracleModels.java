@@ -1037,10 +1037,10 @@ final class OracleModels {
                 : t.count().compareTo(BigInteger.ONE) > 0 ? t.datatype() + "[" + t.count() + "]" : t.datatype();
         boolean bool = t.datatype().equals("BOOL");
         if (t.area().equals("DB")) {
-            return bool ? "DB" + t.db() + ".DBX" + t.offset() + "." + t.bit() + ":BOOL"
+            return bool ? "DB" + t.db() + ".DBX" + t.offset() + "." + t.bit() + ":" + typePart
                     : "DB" + t.db() + ":" + t.offset() + ":" + typePart;
         }
-        return bool ? prefix(t.area()) + t.offset() + "." + t.bit() + ":BOOL"
+        return bool ? prefix(t.area()) + t.offset() + "." + t.bit() + ":" + typePart
                 : prefix(t.area()) + t.offset() + ":" + typePart;
     }
 
